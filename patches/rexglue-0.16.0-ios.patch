@@ -1,0 +1,630 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 09b0168..3f410cc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -206,6 +206,8 @@ elseif (UNIX AND NOT APPLE)
+   else ()
+     set(REX_PLATFORM "linux-${REX_TARGET_PROCESSOR}")
+   endif ()
++elseif (CMAKE_SYSTEM_NAME STREQUAL "iOS")
++  set(REX_PLATFORM "ios-arm64")
+ elseif (APPLE)
+   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+     set(REX_PLATFORM "mac-amd64")
+diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
+index b76c567..57d456b 100644
+--- a/cmake/rexglue_install.cmake
++++ b/cmake/rexglue_install.cmake
+@@ -332,7 +332,7 @@ if (APPLE)
+   )
+ endif ()
+ 
+-if (APPLE)
++if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   get_target_property(_vulkan_loader_path Vulkan::Vulkan IMPORTED_LOCATION)
+   get_filename_component(_vulkan_loader_path "${_vulkan_loader_path}" REALPATH)
+   install(
+diff --git a/include/rex/platform/native_window.h b/include/rex/platform/native_window.h
+index 843e581..f93ea84 100644
+--- a/include/rex/platform/native_window.h
++++ b/include/rex/platform/native_window.h
+@@ -22,12 +22,13 @@ struct NativeWindow {
+     kWayland, /**< window is a wl_surface pointer and display a wl_display pointer. */
+     kX11,     /**< window is an X11 Window id stored as an integer and display a Display pointer. */
+     kAndroid, /**< window is an ANativeWindow pointer. */
++    kUIKit,   /**< window is a UIWindow pointer and layer a CAMetalLayer pointer. */
+   };
+   Type type = Type::kNone;
+   void* window = nullptr;
+   /** The display connection. Null on Win32 and Cocoa. */
+   void* display = nullptr;
+-  /** The CAMetalLayer on Cocoa. Created on first request and owned by the window. */
++  /** The CAMetalLayer on Cocoa and UIKit. Created on first request and owned by the window. */
+   void* layer = nullptr;
+   /** The SDL_Window of an SDL backed window on every platform, otherwise null. */
+   void* sdl = nullptr;
+diff --git a/src/base/memory_posix.cpp b/src/base/memory_posix.cpp
+index 8bcc8d1..1082a3a 100644
+--- a/src/base/memory_posix.cpp
++++ b/src/base/memory_posix.cpp
+@@ -15,6 +15,7 @@
+ #include <cerrno>
+ #include <cstddef>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <functional>
+ #include <charconv>
+@@ -37,7 +38,6 @@
+ 
+ #if REX_PLATFORM_MAC
+ #include <mach/mach.h>
+-#include <mach/mach_vm.h>
+ #include <mach/vm_region.h>
+ #endif  // REX_PLATFORM_MAC
+ 
+@@ -49,6 +49,15 @@
+ 
+ static_assert(sizeof(off_t) == 8);
+ 
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++#define REX_MEMORY_IOS 1
++#else
++#define REX_MEMORY_IOS 0
++#endif
++
+ #if REX_PLATFORM_ANDROID
+ #include <android/sharedmem.h>
+ #endif
+@@ -56,7 +65,7 @@ static_assert(sizeof(off_t) == 8);
+ namespace rex {
+ namespace memory {
+ 
+-#if !REX_PLATFORM_ANDROID
++#if !REX_PLATFORM_ANDROID && !REX_MEMORY_IOS
+ /** Builds a shm_open name from a path, hashing long names on macOS (31 character limit). */
+ static std::string BuildSHMName(const std::filesystem::path& path) {
+   std::string name = path.string();
+@@ -249,24 +258,28 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
+ 
+ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ #if REX_PLATFORM_MAC
+-  mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(base_address);
+-  mach_vm_size_t region_size = 0;
++  // vm_region_64 uses pointer-sized addresses and is also available on iOS.
++  const auto requested_address = reinterpret_cast<vm_address_t>(base_address);
++  vm_address_t address = requested_address;
++  vm_size_t region_size = 0;
+   vm_region_basic_info_data_64_t info;
+   mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+-  mach_port_t object_name;
++  mach_port_t object_name = MACH_PORT_NULL;
+ 
+   kern_return_t kr =
+-      mach_vm_region(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
+-                     reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
++      vm_region_64(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
++                   reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+   if (kr != KERN_SUCCESS) {
+     return false;
+   }
+-  if (address > reinterpret_cast<mach_vm_address_t>(base_address)) {
++  if (object_name != MACH_PORT_NULL) {
++    mach_port_deallocate(mach_task_self(), object_name);
++  }
++  if (address > requested_address) {
+     return false;
+   }
+ 
+-  length = static_cast<size_t>((address + region_size) -
+-                               reinterpret_cast<mach_vm_address_t>(base_address));
++  length = static_cast<size_t>((address + region_size) - requested_address);
+ 
+   if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
+       (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) {
+@@ -303,12 +316,32 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ #endif
+ }
+ 
+-FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
++FileMappingHandle CreateFileMappingHandle([[maybe_unused]] const std::filesystem::path& path,
++                                          size_t length,
+                                           [[maybe_unused]] PageAccess access,
+                                           [[maybe_unused]] bool commit) {
+ #if REX_PLATFORM_ANDROID
+   const int fd = ASharedMemory_create(path.c_str(), length);
+   return fd >= 0 ? fd : kFileMappingHandleInvalid;
++#elif REX_MEMORY_IOS
++  // The iOS app sandbox restricts named POSIX shared memory. All guest views can share a file
++  // descriptor backed by a sparse file in the app container.
++  std::error_code error;
++  const auto directory = std::filesystem::temp_directory_path(error);
++  if (error) {
++    return kFileMappingHandleInvalid;
++  }
++  std::string backing_path = (directory / "rexglue-memory.XXXXXX").string();
++  const int fd = mkstemp(backing_path.data());
++  if (fd < 0) {
++    return kFileMappingHandleInvalid;
++  }
++  // Views keep the descriptor alive. Unlink now so the file cannot outlive the app.
++  if (unlink(backing_path.c_str()) != 0 || ftruncate(fd, static_cast<off_t>(length)) != 0) {
++    close(fd);
++    return kFileMappingHandleInvalid;
++  }
++  return fd;
+ #else
+   int oflag;
+   switch (access) {
+@@ -377,7 +410,7 @@ void RemoveStaleFileMappings([[maybe_unused]] std::string_view prefix) {
+ void CloseFileMappingHandle(FileMappingHandle handle,
+                             [[maybe_unused]] const std::filesystem::path& path) {
+   close(handle);
+-#if !REX_PLATFORM_ANDROID
++#if !REX_PLATFORM_ANDROID && !REX_MEMORY_IOS
+   auto full_path = BuildSHMName(path);
+   shm_unlink(full_path.c_str());
+ #endif
+diff --git a/src/base/process_resources_posix.cpp b/src/base/process_resources_posix.cpp
+index 94d3d88..b36e562 100644
+--- a/src/base/process_resources_posix.cpp
++++ b/src/base/process_resources_posix.cpp
+@@ -24,7 +24,6 @@
+ 
+ #if defined(__APPLE__)
+ #include <mach/mach.h>
+-#include <mach/mach_vm.h>
+ #include <mach/vm_region.h>
+ #endif
+ 
+@@ -60,16 +59,16 @@ long CountOpenDescriptors() {
+ #if defined(__APPLE__)
+ 
+ long CountMemoryRegions() {
+-  mach_vm_address_t address = 0;
+-  mach_vm_size_t size = 0;
++  vm_address_t address = 0;
++  vm_size_t size = 0;
+   long regions = 0;
+   vm_region_basic_info_data_64_t info;
+   while (true) {
+     mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+     mach_port_t object_name = MACH_PORT_NULL;
+     const kern_return_t status =
+-        mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+-                       reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
++        vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
++                     reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+     if (status != KERN_SUCCESS) {
+       break;
+     }
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index b888b85..b13f35e 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -315,6 +315,22 @@ target_link_libraries(
+           rex-vulkan-headers
+ )
+ 
++if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
++  set(REXGLUE_IOS_MOLTENVK_LIBRARY
++      ""
++      CACHE FILEPATH "MoltenVK static iOS device library"
++  )
++  if (NOT EXISTS "${REXGLUE_IOS_MOLTENVK_LIBRARY}")
++    message(FATAL_ERROR "Set REXGLUE_IOS_MOLTENVK_LIBRARY to the ios-arm64 libMoltenVK.a")
++  endif ()
++  target_link_libraries(
++    rexgpu-xenos-vulkan
++    PRIVATE "${REXGLUE_IOS_MOLTENVK_LIBRARY}" "-framework Foundation" "-framework Metal"
++            "-framework QuartzCore" "-framework CoreGraphics" "-framework IOSurface"
++            "-framework UIKit"
++  )
++endif ()
++
+ if (REXGLUE_GPU_D3D12)
+   rexglue_add_shaders(
+     rexgpu-xenos-dxbc
+diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
+index 4942adb..02c90eb 100644
+--- a/src/gpu/xenos/draw_state.cpp
++++ b/src/gpu/xenos/draw_state.cpp
+@@ -1172,6 +1172,19 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+       settings.half_pixel_offset.Get() &&
+       regs.Get<xenos::reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero;
+   i32 exp_bias = is_depth ? 0 : rb_copy_dest_info.copy_dest_exp_bias;
++  if (!is_depth && dest_format_info.fixed &&
++      (rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kUnsignedInteger ||
++       rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kSignedInteger)) {
++    // An integer destination stores value * 2^bias as an integer rather than as a normalized
++    // fraction. The resolve shaders write normalized values, so the component width moves into the
++    // bias. A title reading a 7e3 target back as raw bits (k_2_10_10_10 source, bias 10) then gets
++    // a bias of 0 and the exact bits.
++    u32 integer_bits = 0;
++    for (u8 component_bits : dest_format_info.component_bits) {
++      integer_bits = std::max(integer_bits, static_cast<u32>(component_bits));
++    }
++    exp_bias = std::max(exp_bias - static_cast<i32>(integer_bits), static_cast<i32>(-32));
++  }
+   ResolveEDRAMLayout depth_edram_info;
+   depth_edram_info.packed = 0;
+   if (is_depth || rb_copy_control.depth_clear_enable) {
+@@ -1248,7 +1261,21 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+   bool is_gamma_to_linear = static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format) ==
+                                 xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
+                             copy_dest_coordinate_info.is_copy_command_convert;
+-  if (is_depth ||
++  // The conversion shaders pack fixed point as unsigned, so a resolve to a signed destination loses
++  // everything below 0. A k_16_16(_16_16) target resolved with exponent bias -5 has the same bits as
++  // the signed texture, so copy them.
++  bool is_signed_fixed_16_copy =
++      !is_depth && !copy_dest_info.copy_dest_swap && copy_dest_info.copy_dest_exp_bias == -5 &&
++      copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kSignedRepeatingFraction &&
++      ((static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format) ==
++            xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
++        static_cast<xenos::ColorFormat>(copy_dest_info.copy_dest_format) ==
++            xenos::ColorFormat::k_16_16_16_16) ||
++       (static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format) ==
++            xenos::ColorRenderTargetFormat::k_16_16 &&
++        static_cast<xenos::ColorFormat>(copy_dest_info.copy_dest_format) ==
++            xenos::ColorFormat::k_16_16));
++  if (is_depth || is_signed_fixed_16_copy ||
+       (!copy_dest_info.copy_dest_exp_bias && !is_gamma_to_linear &&
+        xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select) &&
+        xenos::IsColorResolveFormatBitwiseEquivalent(
+@@ -1289,6 +1316,14 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+   constants_out.dest_relative.coordinate_info = coordinate_info;
+   constants_out.dest_relative.dest_info = copy_dest_info;
+   constants_out.dest_relative.dest_coordinate_info = copy_dest_coordinate_info;
++  if (is_signed_fixed_16_copy &&
++      !xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select)) {
++    // The bit copy shaders take one sample.
++    constants_out.dest_relative.dest_coordinate_info.copy_sample_select =
++        copy_dest_coordinate_info.copy_sample_select == xenos::CopySampleSelect::k23
++            ? xenos::CopySampleSelect::k2
++            : xenos::CopySampleSelect::k0;
++  }
+   constants_out.dest_base = copy_dest_base;
+ 
+   if (shader != ResolveCopyShaderIndex::kUnknown) {
+diff --git a/src/gpu/xenos/host/surface.cpp b/src/gpu/xenos/host/surface.cpp
+index 66f0c7e..ce18b7f 100644
+--- a/src/gpu/xenos/host/surface.cpp
++++ b/src/gpu/xenos/host/surface.cpp
+@@ -17,6 +17,7 @@ Surface::TypeIndex NativeSurface::GetType() const {
+     case NativeWindow::Type::kX11:
+       return kTypeIndexXCBWindow;
+     case NativeWindow::Type::kCocoa:
++    case NativeWindow::Type::kUIKit:
+       return kTypeIndexCAMetalLayer;
+     case NativeWindow::Type::kAndroid:
+       return kTypeIndexAndroidNativeWindow;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+index d2f5437..d8bbc28 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+@@ -23,7 +23,11 @@
+ #include "gpu/xenos/host/vulkan/vulkan_objects.h"
+ #include "gpu/xenos/host/vulkan/vulkan_to_string.h"
+ 
+-#if REX_PLATFORM_MAC
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++// api.h omits Vulkan entry-point declarations for dynamic desktop loaders.
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance, const char*);
++extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance, const VkAllocationCallbacks*);
++#elif REX_PLATFORM_MAC
+ #include "vulkan_moltenvk.h"
+ #endif
+ 
+@@ -41,6 +45,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   Functions& ifn = vulkan_instance->functions_;
+ 
+   bool functions_loaded = true;
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  ifn.vkGetInstanceProcAddr = &::vkGetInstanceProcAddr;
++  ifn.vkDestroyInstance = &::vkDestroyInstance;
++#else
+   bool loader_loaded = false;
+ #if REX_PLATFORM_MAC
+   const MacOSVulkanRuntimePaths macos_runtime_paths = DetectMacOSVulkanRuntimePaths();
+@@ -83,6 +91,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   REX_VK_LOAD_LOADER_FUNCTION(vkGetInstanceProcAddr);
+   REX_VK_LOAD_LOADER_FUNCTION(vkDestroyInstance);
+ #undef REX_VK_LOAD_LOADER_FUNCTION
++#endif
+   if (!functions_loaded) {
+     REXUI_FAIL(nullptr, "Failed to get Vulkan loader function pointers");
+   }
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 34c3352..955287e 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -39,6 +39,25 @@
+ #include <rex/platform/perf.h>
+ #include "gpu/xenos/host/present_policy.h"
+ 
++#if defined(__APPLE__)
++#include <dlfcn.h>
++namespace {
++// An iOS host exports this flag and sets it while the app is not active. iOS fails GPU work
++// submitted from the background, which loses the device.
++bool HostGpuPaused() {
++  static const std::atomic<int>* const flag =
++      static_cast<const std::atomic<int>*>(dlsym(RTLD_DEFAULT, "rex_host_gpu_paused"));
++  return flag && flag->load(std::memory_order_relaxed) != 0;
++}
++}  // namespace
++#else
++namespace {
++bool HostGpuPaused() {
++  return false;
++}
++}  // namespace
++#endif
++
+ namespace rex {
+ namespace gpu {
+ namespace vulkan {
+@@ -1013,6 +1032,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+ }
+ 
+ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers) {
++  if (HostGpuPaused()) {
++    return PaintResult::kNotPresented;
++  }
+   u64 current_paint_submission_index = paint_context_.submission_tracker.GetCurrentSubmission();
+   u64 paint_submission_count = static_cast<u64>(paint_context_.submissions.size());
+   if (current_paint_submission_index >= paint_submission_count) {
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 4b9aaf2..c96141e 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -11,7 +11,9 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
+@@ -19,6 +21,7 @@
+ #include <span>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <tuple>
+ #include <utility>
+ #include <vector>
+@@ -60,6 +63,25 @@
+ 
+ static_assert(GLSLANG_VERSION_MAJOR == 16);
+ 
++#if defined(__APPLE__)
++#include <dlfcn.h>
++namespace {
++// An iOS host exports this flag and sets it while the app is not active. iOS fails GPU work
++// submitted from the background, which loses the device.
++bool HostGpuPaused() {
++  static const std::atomic<int>* const flag =
++      static_cast<const std::atomic<int>*>(dlsym(RTLD_DEFAULT, "rex_host_gpu_paused"));
++  return flag && flag->load(std::memory_order_relaxed) != 0;
++}
++}  // namespace
++#else
++namespace {
++bool HostGpuPaused() {
++  return false;
++}
++}  // namespace
++#endif
++
+ namespace rex::gpu::vulkan {
+ 
+ namespace {
+@@ -3956,6 +3978,12 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+     return true;
+   }
++  // A title that reads back only small images, such as an occlusion depth buffer, does not need
++  // every full screen resolve copied to the CPU each frame.
++  if (i32 max_kb = GetXenosSettings().readback_resolve_max_kb.Get();
++      max_kb > 0 && written_length > static_cast<u32>(max_kb) * 1024) {
++    return true;
++  }
+ 
+   auto acquire_readback_slot = [&](ReadbackBuffer& readback, u32 index, u32 size) -> bool {
+     if (readback.buffers[index] != VK_NULL_HANDLE && size <= readback.sizes[index] &&
+@@ -4875,6 +4903,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+ 
+ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   REX_PROFILE_SCOPE("Submission");
++  while (HostGpuPaused()) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++  }
+   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index a949d86..90da2e3 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -33,6 +33,9 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(std::string, readback_resolve, "none",
+               "Controls CPU readback of render to texture resolve results",
+               Allowed("none", "fast", "some", "full"));
++  REX_SETTING(i32, readback_resolve_max_kb, 0,
++              "Largest resolve in kilobytes that is read back to the CPU, 0 reads back every size",
++              Range{0, 1048576});
+   REX_SETTING(bool, readback_memexport, true,
+               "Enable CPU readback of shader memexport writes. Keeps guest memory coherent and "
+               "adds GPU and CPU sync cost");
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index 27c3401..2b80b76 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -13,6 +13,7 @@
+ #include <atomic>
+ #include <bit>
+ #include <chrono>
++#include <ctime>
+ #include <cstddef>
+ #include <cstring>
+ #include <memory>
+@@ -363,6 +364,22 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, MappedU64 in
+ u32 NtYieldExecution_entry() {
+   KernelThread::CheckStop();
+   KernelThread::WriteKernelTime();
++#if defined(__APPLE__)
++  // Titles with idle job workers call this in a tight loop. With a free core the host yield returns
++  // at once, so each idle worker burns a whole core and a phone throttles. A thread that keeps
++  // yielding with no work in between sleeps briefly instead.
++  thread_local u64 last_yield_ns = 0;
++  thread_local u32 yield_streak = 0;
++  u64 now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  yield_streak = now_ns - last_yield_ns < 20000 ? yield_streak + 1 : 0;
++  if (yield_streak >= 32) {
++    timespec idle = {0, yield_streak >= 256 ? 250000 : 60000};
++    nanosleep(&idle, nullptr);
++    last_yield_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    return X_STATUS_SUCCESS;
++  }
++  last_yield_ns = now_ns;
++#endif
+   rex::platform::MaybeYield();
+   return X_STATUS_SUCCESS;
+ }
+diff --git a/src/kernel/xma/context.cpp b/src/kernel/xma/context.cpp
+index bc641a1..d7927ce 100644
+--- a/src/kernel/xma/context.cpp
++++ b/src/kernel/xma/context.cpp
+@@ -102,6 +102,9 @@ bool XMAContext::Work() {
+   memory::RingBuffer output_rb = PrepareOutputRingBuffer(&data);
+ 
+   if (data.IsConsumeOnlyContext()) {
++    if (current_frame_remaining_subframes_ == 0) {
++      FlushCarry(data);
++    }
+     if (current_frame_remaining_subframes_ == 0) {
+       return true;
+     }
+@@ -125,7 +128,8 @@ bool XMAContext::Work() {
+     Decode(&data);
+     wrote_any |= (Consume(&output_rb, &data) > 0);
+ 
+-    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0) ||
++    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0 &&
++         !carry_valid_) ||
+         data.error_status == 4) {
+       break;
+     }
+@@ -508,14 +512,40 @@ bool XMAContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_pac
+   return true;
+ }
+ 
++void XMAContext::FlushCarry(const XMA_CONTEXT_DATA& data) {
++  if (!carry_valid_) {
++    return;
++  }
++
++  // The hardware emits one frame of output for each frame of input. The realignment holds the last
++  // one back until the next frame supplies its tail, so a stream that ends would stay one frame
++  // short, and a title that counts the samples would wait for the end forever.
++  const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data.is_stereo;
++  const size_t carry_bytes = (kBytesPerFrameChannel << data.is_stereo) - pad_bytes;
++  std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
++  std::memset(raw_frame_.data() + carry_bytes, 0, pad_bytes);
++
++  current_frame_remaining_subframes_ = 4 << data.is_stereo;
++  loop_frame_output_limit_ = pending_output_limit_;
++  current_frame_remaining_subframes_ -=
++      std::min(pending_start_skip_, current_frame_remaining_subframes_);
++
++  // The next frame starts a new carry without output, which keeps the count exact when the input
++  // only ran dry for a moment.
++  carry_valid_ = false;
++  pending_output_limit_ = 0;
++  pending_start_skip_ = 0;
++}
++
+ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
+   REX_PROFILE_SCOPE("apu");
+ 
+-  if (!data->IsAnyInputBufferValid()) {
++  if (current_frame_remaining_subframes_ > 0) {
+     return;
+   }
+ 
+-  if (current_frame_remaining_subframes_ > 0) {
++  if (!data->IsAnyInputBufferValid()) {
++    FlushCarry(*data);
+     return;
+   }
+ 
+diff --git a/src/kernel/xma/context.h b/src/kernel/xma/context.h
+index 9072812..220fe83 100644
+--- a/src/kernel/xma/context.h
++++ b/src/kernel/xma/context.h
+@@ -255,6 +255,9 @@ class XMAContext {
+    */
+   void Decode(XMA_CONTEXT_DATA* data);
+   u8 Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
++
++  /** Queues the frame that the realignment holds back, once no input is left to complete it. */
++  void FlushCarry(const XMA_CONTEXT_DATA& data);
+   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
+   void ClearLocked(XMA_CONTEXT_DATA* data);
+   /**
+diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
+index 0175ee8..2dcfd12 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.cpp
++++ b/src/ui/sdl3/sdl3_ui_driver.cpp
+@@ -517,7 +517,11 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
+   std::string driver = video_driver.Get();
+ #if REX_PLATFORM_MAC
+   if (driver.empty()) {
++#if TARGET_OS_IOS
++    driver = "uikit";
++#else
+     driver = "cocoa";
++#endif
+   }
+ #endif
+   if (!driver.empty()) {
+@@ -819,9 +823,16 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
+     result.window = hwnd;
+     return result;
+   }
+-  if (void* ns = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr)) {
+-    result.type = NativeWindow::Type::kCocoa;
+-    result.window = ns;
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  constexpr const char* apple_window_property = SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER;
++  constexpr auto apple_window_type = NativeWindow::Type::kUIKit;
++#else
++  constexpr const char* apple_window_property = SDL_PROP_WINDOW_COCOA_WINDOW_POINTER;
++  constexpr auto apple_window_type = NativeWindow::Type::kCocoa;
++#endif
++  if (void* window = SDL_GetPointerProperty(props, apple_window_property, nullptr)) {
++    result.type = apple_window_type;
++    result.window = window;
+ #if REX_PLATFORM_MAC
+     State& mutable_state = *state_;
+     if (!mutable_state.metal_view) {
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index 25bb63f..fe71ac2 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -267,7 +267,7 @@ target_include_directories(
+ # other platform needs the SDK to build. macOS needs Vulkan 1.4 at run time, and 1.4.328 is the
+ # first SDK with MoltenVK 1.4.0, the first MoltenVK that reports 1.4. The SDKs from 1.4.304 to
+ # 1.4.313 include MoltenVK 1.2.11, and 1.4.321 includes 1.3.0.
+-if (APPLE)
++if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   find_file(
+     _moltenvk_dylib libMoltenVK.dylib
+     HINTS ENV VULKAN_SDK

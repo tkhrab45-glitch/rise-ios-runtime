@@ -1,0 +1,80 @@
+name: iOS runtime
+
+on:
+  push:
+    paths: ["patches/**", ".github/workflows/runtime.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      REXGLUE_TAG: v0.16.0
+      MOLTENVK_TAG: v1.4.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          clang --version
+          cmake --version
+          command -v ninja || brew install ninja
+
+      - name: Get ReXGlue and apply the iOS patch
+        run: |
+          git clone --quiet --depth 1 --branch "$REXGLUE_TAG" --recurse-submodules --shallow-submodules \
+            https://github.com/rexglue/rexglue-sdk.git src
+          git -C src apply --verbose "$PWD/patches/rexglue-0.16.0-ios.patch"
+
+      - name: Get MoltenVK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$MOLTENVK_TAG" --repo KhronosGroup/MoltenVK --pattern 'MoltenVK-ios.tar'
+          tar -xf MoltenVK-ios.tar
+          lib=$(find "$PWD/MoltenVK" -path '*static*ios-arm64/libMoltenVK.a' | head -1)
+          test -n "$lib"
+          echo "MOLTENVK_LIB=$lib" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          set -o pipefail
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -S src -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+            -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$sdk/usr/lib/libiconv.tbd" \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_LIB" 2>&1 | tee configure.log
+
+      - name: Build
+        run: |
+          set -o pipefail
+          cmake --build build --parallel --target \
+            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu rexgpu-xenos-vulkan \
+            rexapu-sdl3 rexhid-sdl3 rexui-sdl3 -- -k 0 2>&1 | tee build.log
+
+      - name: Errors
+        if: failure()
+        run: grep -nE 'error:|Error at|FAILED:|Undefined symbols' -A6 configure.log build.log | head -400 || true
+
+      - name: Collect
+        run: |
+          mkdir runtime
+          find src/out build -name '*.dylib' -exec cp {} runtime/ \;
+          ls -l runtime
+          file runtime/*.dylib
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-runtime
+          path: |
+            runtime/*.dylib
+            *.log
