@@ -1,15 +1,15 @@
-name: iOS runtime
+name: iOS test app
 
 on:
   push:
-    paths: ["patches/**", ".github/workflows/runtime.yml"]
+    paths: ["patches/**", "app/**", ".github/workflows/app.yml"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  runtime:
+  app:
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -45,7 +45,7 @@ jobs:
         run: |
           set -o pipefail
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
-          cmake -S src -B build -G Ninja \
+          cmake -S app -B build -G Ninja -DREXSDK_DIR="$PWD/src" \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
@@ -56,25 +56,32 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          cmake --build build --parallel --target \
-            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu rexgpu-xenos-vulkan \
-            rexapu-sdl3 rexhid-sdl3 rexui-sdl3 -- -k 0 2>&1 | tee build.log
+          cmake --build build --parallel --target rise -- -k 0 2>&1 | tee build.log
 
       - name: Errors
         if: failure()
         run: grep -nE 'error:|Error at|FAILED:|Undefined symbols' -A6 configure.log build.log | head -400 || true
 
-      - name: Collect
+      - name: Package
         run: |
-          mkdir runtime
-          find src/out build -name '*.dylib' -exec cp {} runtime/ \;
-          ls -l runtime
-          file runtime/*.dylib
+          app=$(find build -name rise.app -maxdepth 3 | head -1)
+          plutil -lint "$app/Info.plist"
+          ls -l "$app" "$app/Frameworks"
+          for f in "$app/rise" "$app"/Frameworks/*.dylib; do
+            otool -L "$f" | grep '@rpath' | awk '{print $1}' | sed 's|@rpath/||' | while read -r lib; do
+              test -e "$app/Frameworks/$lib" || { echo "missing $lib, needed by $f"; exit 1; }
+            done
+            codesign --force --sign - "$f"
+          done
+          codesign --force --sign - "$app"
+          mkdir -p Payload && cp -R "$app" Payload/
+          zip -qry rise-test.ipa Payload
+          ls -l rise-test.ipa
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ios-runtime
+          name: rise-test-ipa
           path: |
-            runtime/*.dylib
+            rise-test.ipa
             *.log
