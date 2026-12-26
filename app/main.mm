@@ -1,6 +1,7 @@
 // The iPhone host of the recompiled game.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 
 #include <atomic>
@@ -20,6 +21,25 @@
 
 rex::kernel::RecompiledModule& GetRecompiledModule();
 
+#if defined(RISE_STUB)
+// The game library of a private copy of the app, or null.
+static rex::kernel::RecompiledModule* LoadGameLibrary() {
+  NSString* path = [NSBundle.mainBundle.privateFrameworksPath
+      stringByAppendingPathComponent:@"librise_game.dylib"];
+  if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+    return nullptr;
+  }
+  void* library = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+  if (!library) {
+    NSLog(@"The game library does not load: %s", dlerror());
+    return nullptr;
+  }
+  using Entry = rex::kernel::RecompiledModule* (*)();
+  const auto entry = reinterpret_cast<Entry>(dlsym(library, "RiseRecompiledModule"));
+  return entry ? entry() : nullptr;
+}
+#endif
+
 // iOS stops the GPU work of an app in the background. The Vulkan driver looks this up by name and
 // waits while it is set.
 extern "C" __attribute__((used, visibility("default"))) std::atomic<int> rex_host_gpu_paused{0};
@@ -28,7 +48,7 @@ namespace {
 
 class RiseApp final : public rex::app::TitleApp {
  public:
-  RiseApp() : TitleApp("rise", GetRecompiledModule()) {}
+  explicit RiseApp(rex::kernel::RecompiledModule& game) : TitleApp("rise", game) {}
 };
 
 void WatchForeground() {
@@ -100,7 +120,14 @@ int main(int argc, char** argv) {
     WatchForeground();
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 
-    RiseApp app;
+#if defined(RISE_STUB)
+    rex::kernel::RecompiledModule* const library = LoadGameLibrary();
+    const bool has_game = library != nullptr;
+    RiseApp app(has_game ? *library : GetRecompiledModule());
+#else
+    const bool has_game = true;
+    RiseApp app(GetRecompiledModule());
+#endif
     if (app.Init(rex::CLIArgList::Parse(settings))) {
       TouchControls* controls = nil;
       if (const auto window = app.GetUI().GetNativeWindow();
@@ -113,20 +140,18 @@ int main(int argc, char** argv) {
       UIApplication.sharedApplication.idleTimerDisabled = YES;
 
       bool running = true;
-#if defined(RISE_STUB)
-      controls.message = [NSString
-          stringWithFormat:@"Runtime started.\nGraphics: %s\n\nThis is the test app, without the "
-                           @"game.\nTry the buttons and sticks.",
-                           app.GetGraphics().GetDriverName().c_str()];
-#else
-      if ([NSFileManager.defaultManager
-              fileExistsAtPath:@((game + "/default.xex").c_str())]) {
+      if (!has_game) {
+        controls.message = [NSString
+            stringWithFormat:@"Runtime started.\nGraphics: %s\n\nThis app has no game in it.\nTry "
+                             @"the buttons and sticks.",
+                             app.GetGraphics().GetDriverName().c_str()];
+      } else if ([NSFileManager.defaultManager
+                     fileExistsAtPath:@((game + "/default.xex").c_str())]) {
         running = static_cast<bool>(app.LaunchTitle());
       } else {
         controls.message = @"No game files.\nCopy the folder rottr-game into this app's folder in "
                            @"the Files app, then open the app again.";
       }
-#endif
 
       auto next = std::chrono::steady_clock::now();
       while (running && app.RunFrame()) {

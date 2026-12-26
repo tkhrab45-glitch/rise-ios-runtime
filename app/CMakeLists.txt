@@ -1,7 +1,8 @@
 # The iPhone app. Builds in one tree with the patched ReXGlue source, REXSDK_DIR.
 #
 # RISE_GAME_DIR names the folder with generated/default and src/rise_hooks.cpp. Without it the app
-# links a stub in place of the game, which tests signing, start-up, Vulkan and the touch controls.
+# holds no game. It then loads Frameworks/librise_game.dylib when somebody adds that library to
+# their own copy, and otherwise tests signing, start-up, Vulkan and the touch controls.
 cmake_minimum_required(VERSION 3.25)
 project(rise LANGUAGES C CXX OBJCXX)
 
