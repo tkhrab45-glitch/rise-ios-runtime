@@ -19,7 +19,7 @@ add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 
 add_executable(rise MACOSX_BUNDLE main.mm touch_controls.mm)
 target_link_libraries(rise PRIVATE rex::sdk SDL3::SDL3 "-framework Foundation" "-framework UIKit"
-                                   "-framework QuartzCore")
+                                   "-framework QuartzCore" "-framework CoreGraphics")
 target_compile_options(rise PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 rexglue_apply_target_settings(rise)
 rexglue_link_host_allocator(rise)
