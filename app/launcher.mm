@@ -2,6 +2,8 @@
 
 #import "settings_panel.h"
 
+#include <initializer_list>
+
 namespace {
 
 UIColor* Color(int rgb, CGFloat alpha) {
