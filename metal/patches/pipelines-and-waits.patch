@@ -1,5 +1,5 @@
 diff --git a/src/xenia/gpu/command_processor.cc b/src/xenia/gpu/command_processor.cc
-index 3b1502a31..3ef20168f 100644
+index 3b1502a31..2a0a4d3b1 100644
 --- a/src/xenia/gpu/command_processor.cc
 +++ b/src/xenia/gpu/command_processor.cc
 @@ -646,6 +646,8 @@ void CommandProcessor::WorkerThreadMain() {
@@ -31,37 +31,27 @@ index 3b1502a31..3ef20168f 100644
  void CommandProcessor::WriteGuestFence(uint8_t* destination,
                                         uint32_t physical_address,
                                         uint32_t value) {
-@@ -893,6 +901,21 @@ void CommandProcessor::WriteGuestFence(uint8_t* destination,
+@@ -893,6 +901,9 @@ void CommandProcessor::WriteGuestFence(uint8_t* destination,
  void CommandProcessor::DispatchGuestInterrupt(uint32_t cpu_mask) {
    HeldGuestSignal signal;
    signal.value = cpu_mask;
 +  for (size_t i = 0; i < std::size(signal.scratch); ++i) {
 +    signal.scratch[i] = register_file_->values[kInterruptScratchRegisters[i]];
 +  }
-+  // The function with which Rise of the Tomb Raider's Direct3D wakes the thread
-+  // that sends the commands of the pass that comes next. The commands before
-+  // it only have to be read by then, not done, and it goes out at once on a
-+  // console. The thread waits for fences where it needs the GPU to be done,
-+  // and those stay held back.
-+  constexpr uint32_t kSendCommandsCallback = 0x829EF070;
-+  if (pass_flip_waits.load(std::memory_order_relaxed) &&
-+      signal.scratch[1] == kSendCommandsCallback) {
-+    PerformGuestSignal(signal);
-+    flip_waits_passed.fetch_add(1, std::memory_order_relaxed);
-+    return;
-+  }
    signal.submission =
        std::max(TakeMemexportSignalSubmission(), GetHeldGpuWritesSubmission());
    HoldOrPerformGuestSignal(signal);
-@@ -915,16 +938,69 @@ void CommandProcessor::HoldOrPerformGuestSignal(const HeldGuestSignal& signal) {
+@@ -915,16 +926,71 @@ void CommandProcessor::HoldOrPerformGuestSignal(const HeldGuestSignal& signal) {
    }
  }
  
 +bool CommandProcessor::PassFlipWait(uint32_t poll_address, uint32_t wait_info,
 +                                    uint32_t ref) {
-+  // The functions Rise of the Tomb Raider's Direct3D calls when a frame is
-+  // shown: one counts the frames, the other tells a profiler.
-+  constexpr uint32_t kFlipCallbacks[] = {0x829E7EE8, 0x829F12A8};
++  // What Rise of the Tomb Raider calls at the end of a frame: Direct3D counts
++  // the frames shown and tells a profiler, and the game releases a semaphore
++  // that lets it have two frames with the GPU. None of them changes anything
++  // the commands after the wait use.
++  constexpr uint32_t kFlipCallbacks[] = {0x829E7EE8, 0x829F12A8, 0x82497B90};
 +  if (!pass_flip_waits.load(std::memory_order_relaxed) || ref ||
 +      (wait_info & 7) != 3 || held_guest_signals_.empty()) {
 +    return false;
@@ -193,7 +183,7 @@ index 115804cde..7993dd73e 100644
    // any after them whose submission has completed or that were held for too
    // long, awaiting those.
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
-index 491d8a014..7a80b9c50 100644
+index 491d8a014..b6495b1d9 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
 +++ b/src/xenia/gpu/metal/metal_pipeline_cache.cc
 @@ -7,6 +7,7 @@
@@ -285,7 +275,7 @@ index 491d8a014..7a80b9c50 100644
                             ? cores
 -                           : std::max(cores * 3 / 4, 1u);
 +                           // The recompiled game needs the cores while it runs.
-+                           : std::min(std::max(cores * 3 / 4, 1u), 2u);
++                           : std::min(std::max(cores * 3 / 4, 1u), 3u);
    creation_queue_.SetActiveThreadLimit(limit);
    XELOGI("Metal: {} shader/pipeline compile thread(s)", limit);
  }
