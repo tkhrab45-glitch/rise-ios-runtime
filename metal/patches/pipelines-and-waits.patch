@@ -1,5 +1,5 @@
 diff --git a/src/xenia/gpu/command_processor.cc b/src/xenia/gpu/command_processor.cc
-index 3b1502a31..28bfbe4b7 100644
+index 3b1502a31..590badf3b 100644
 --- a/src/xenia/gpu/command_processor.cc
 +++ b/src/xenia/gpu/command_processor.cc
 @@ -646,6 +646,8 @@ void CommandProcessor::WorkerThreadMain() {
@@ -19,8 +19,100 @@ index 3b1502a31..28bfbe4b7 100644
        OnGuestWaitEnd();
        ReturnFromWait();
        if (!worker_running_ || HasPendingFunctions()) {
+@@ -878,6 +881,11 @@ bool CommandProcessor::WaitForGuestCallback(uint64_t seen,
+   });
+ }
+ 
++namespace {
++constexpr uint32_t kInterruptScratchRegisters[] = {
++    XE_GPU_REG_SCRATCH_REG0, XE_GPU_REG_SCRATCH_REG4, XE_GPU_REG_SCRATCH_REG5};
++}  // namespace
++
+ void CommandProcessor::WriteGuestFence(uint8_t* destination,
+                                        uint32_t physical_address,
+                                        uint32_t value) {
+@@ -893,6 +901,9 @@ void CommandProcessor::WriteGuestFence(uint8_t* destination,
+ void CommandProcessor::DispatchGuestInterrupt(uint32_t cpu_mask) {
+   HeldGuestSignal signal;
+   signal.value = cpu_mask;
++  for (size_t i = 0; i < std::size(signal.scratch); ++i) {
++    signal.scratch[i] = register_file_->values[kInterruptScratchRegisters[i]];
++  }
+   signal.submission =
+       std::max(TakeMemexportSignalSubmission(), GetHeldGpuWritesSubmission());
+   HoldOrPerformGuestSignal(signal);
+@@ -915,16 +926,69 @@ void CommandProcessor::HoldOrPerformGuestSignal(const HeldGuestSignal& signal) {
+   }
+ }
+ 
++bool CommandProcessor::PassFlipWait(uint32_t poll_address, uint32_t wait_info,
++                                    uint32_t ref) {
++  // The functions Rise of the Tomb Raider's Direct3D calls when a frame is
++  // shown: one counts the frames, the other tells a profiler.
++  constexpr uint32_t kFlipCallbacks[] = {0x829E7EE8, 0x829F12A8};
++  if (!pass_flip_waits.load(std::memory_order_relaxed) || ref ||
++      (wait_info & 7) != 3 || held_guest_signals_.empty()) {
++    return false;
++  }
++  const uint32_t scratch_address =
++      register_file_->values[XE_GPU_REG_SCRATCH_ADDR];
++  if ((poll_address ^ scratch_address) & 0x1FFFFFFC) {
++    return false;
++  }
++  HeldGuestSignal* last = nullptr;
++  for (HeldGuestSignal& signal : held_guest_signals_) {
++    if (!signal.destination) {
++      last = &signal;
++    }
++  }
++  if (!last || last->passed ||
++      std::find(std::begin(kFlipCallbacks), std::end(kFlipCallbacks),
++                last->scratch[1]) == std::end(kFlipCallbacks)) {
++    return false;
++  }
++  last->passed = true;
++  // As the handler leaves it.
++  xe::store<uint32_t>(memory_->TranslatePhysical(scratch_address), 0);
++  flip_waits_passed.fetch_add(1, std::memory_order_relaxed);
++  return true;
++}
++
+ void CommandProcessor::PerformGuestSignal(const HeldGuestSignal& signal) {
+   if (signal.destination) {
+     xe::store(signal.destination, signal.value);
+     return;
+   }
++  uint8_t* scratch = nullptr;
++  uint32_t later_scratch[std::size(kInterruptScratchRegisters)];
++  if (signal.passed) {
++    scratch = memory_->TranslatePhysical(
++        register_file_->values[XE_GPU_REG_SCRATCH_ADDR]);
++    for (size_t i = 0; i < std::size(later_scratch); ++i) {
++      uint8_t* word = scratch + (kInterruptScratchRegisters[i] -
++                                 XE_GPU_REG_SCRATCH_REG0) *
++                                    sizeof(uint32_t);
++      later_scratch[i] = xe::load<uint32_t>(word);
++      xe::store_and_swap<uint32_t>(word, signal.scratch[i]);
++    }
++  }
+   for (int n = 0; n < 6; n++) {
+     if (signal.value & (1 << n)) {
+       graphics_system_->DispatchInterruptCallback(1, n);
+     }
+   }
++  if (scratch) {
++    for (size_t i = 0; i < std::size(later_scratch); ++i) {
++      xe::store<uint32_t>(scratch + (kInterruptScratchRegisters[i] -
++                                     XE_GPU_REG_SCRATCH_REG0) *
++                                        sizeof(uint32_t),
++                          later_scratch[i]);
++    }
++  }
+ }
+ 
+ void CommandProcessor::PerformCompletedHeldSignals() {
 diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
-index 115804cde..75facff42 100644
+index 115804cde..7993dd73e 100644
 --- a/src/xenia/gpu/command_processor.h
 +++ b/src/xenia/gpu/command_processor.h
 @@ -26,6 +26,7 @@
@@ -31,7 +123,7 @@ index 115804cde..75facff42 100644
  #include "xenia/base/math.h"
  #include "xenia/base/ring_buffer.h"
  #include "xenia/gpu/frame_effects.h"
-@@ -120,6 +121,24 @@ enum class GammaRampType {
+@@ -120,6 +121,29 @@ enum class GammaRampType {
    kPWL,
  };
  
@@ -53,9 +145,41 @@ index 115804cde..75facff42 100644
 +};
 +inline GuestWaitReport guest_wait_report;
 +
++// Whether the command processor goes on past the wait for the interrupt that
++// tells the game a frame is on the screen (PassFlipWait), and how often it did.
++inline std::atomic<bool> pass_flip_waits{true};
++inline std::atomic<uint64_t> flip_waits_passed{0};
++
  class CommandProcessor {
   public:
    using ReportHandle = uint32_t;
+@@ -855,6 +879,12 @@ class CommandProcessor {
+     // In guest byte order, or the CPU mask of an interrupt.
+     uint32_t value = 0;
+     std::chrono::steady_clock::time_point held_since;
++    // For an interrupt, the scratch registers its handler finds in memory: the
++    // CPUs to interrupt, the function to call and its argument.
++    uint32_t scratch[3] = {};
++    // The commands after it were let go on, so the memory may hold the values
++    // for a later interrupt.
++    bool passed = false;
+   };
+   std::deque<HeldGuestSignal> held_guest_signals_;
+   // The latest submission a held-back signal waits for.
+@@ -863,6 +893,13 @@ class CommandProcessor {
+   // completed, otherwise holds it back behind the others.
+   void HoldOrPerformGuestSignal(const HeldGuestSignal& signal);
+   void PerformGuestSignal(const HeldGuestSignal& signal);
++  // For a memory poll that didn't match: whether it is only for the handler of
++  // the last held-back interrupt to be done, and that interrupt only tells the
++  // game that a frame is on the screen. What the game draws next may go where
++  // that frame was, which matters to a console showing it from there. Here it
++  // was copied for the screen in command order. The interrupt itself stays
++  // held back until the GPU is done.
++  bool PassFlipWait(uint32_t poll_address, uint32_t wait_info, uint32_t ref);
+   // Performs the first await_count held-back signals, waiting for the GPU, and
+   // any after them whose submission has completed or that were held for too
+   // long, awaiting those.
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
 index 491d8a014..7a80b9c50 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
@@ -476,7 +600,7 @@ index 000000000..1c8c652e1
 +
 +#endif  // XENIA_GPU_METAL_METAL_PIPELINE_REPORT_H_
 diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
-index 485331544..b17a348ce 100644
+index 485331544..14634b407 100644
 --- a/src/xenia/gpu/pm4_command_processor_implement.h
 +++ b/src/xenia/gpu/pm4_command_processor_implement.h
 @@ -1049,6 +1049,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
@@ -488,7 +612,18 @@ index 485331544..b17a348ce 100644
    uint32_t polls = 0;
  
    bool poll_woken = false;
-@@ -1096,6 +1098,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
+@@ -1085,6 +1087,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
+       }
+     }
+     matched = MatchValueAndRef(value & mask, ref, wait_info);
++    if (!matched && is_memory &&
++        COMMAND_PROCESSOR::PassFlipWait(poll_reg_addr, wait_info, ref)) {
++      matched = true;
++    }
+     if (matched) {
+       if (is_memory && wait >= 0x100 && poll_iters) {
+         poll_wake_misses_ = poll_woken ? 0 : poll_wake_misses_ + 1;
+@@ -1096,6 +1102,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
      if (!matched) {
        if (!waiting) {
          waiting = true;
@@ -497,7 +632,7 @@ index 485331544..b17a348ce 100644
          OnGuestWaitBegin();
        }
        // The guest may be waiting for a held-back signal before it writes what
-@@ -1176,6 +1180,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
+@@ -1176,6 +1184,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
      }
    } while (!matched);
    if (waiting) {

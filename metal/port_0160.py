@@ -99,6 +99,10 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
       last_guest_counts[poll][held] = count;
     }
   }
+  static uint64_t last_passed = 0;
+  const uint64_t passed = xe::gpu::flip_waits_passed.load(std::memory_order_relaxed);
+  idle += fmt::format(" passed {:.1f} flip waits;", double(passed - last_passed) / frames);
+  last_passed = passed;
   REXGPU_INFO("Metal: command thread idle per frame:{} last poll {:08X} info {:X}", idle,
               guest.poll_address.load(std::memory_order_relaxed),
               guest.poll_info.load(std::memory_order_relaxed));
@@ -215,6 +219,7 @@ extern "C" __attribute__((visibility("default"))) void RexMetalSetSync(bool earl
 // Whether the GPU passes constants shaders wrote on to the draws by itself.
 extern "C" __attribute__((visibility("default"))) void RexMetalSetLateConstants(bool late) {
   xe::gpu::metal::gpu_timing.gpu_constants.store(late, std::memory_order_relaxed);
+  xe::gpu::pass_flip_waits.store(late, std::memory_order_relaxed);
 }
 
 // UI thread only, before or after the title starts. A limit of 0 is the game's own rate.
