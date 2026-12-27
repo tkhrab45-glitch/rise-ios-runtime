@@ -63,7 +63,7 @@ struct MetalDriver {
   uint64_t (*backlog)() = nullptr;
   bool (*prebuild)(uint64_t*, uint64_t*) = nullptr;
   bool (*set_fill)(bool) = nullptr;
-  void (*set_fast_signals)(bool) = nullptr;
+  void (*set_sync)(bool, bool) = nullptr;
 };
 MetalDriver g_metal;
 
@@ -93,7 +93,7 @@ void FindMetalDriver() {
   find(g_metal.backlog, "RexMetalShaderBacklog");
   find(g_metal.prebuild, "RexMetalShaderPrebuildProgress");
   find(g_metal.set_fill, "RexMetalSetFillDisplay");
-  find(g_metal.set_fast_signals, "RexMetalSetFastSignals");
+  find(g_metal.set_sync, "RexMetalSetSync");
 }
 
 class RiseApp final : public rex::app::TitleApp {
@@ -260,8 +260,8 @@ int main(int argc, char** argv) {
         if (metal && g_metal.set_fill) {
           g_metal.set_fill(now.fill);
         }
-        if (metal && g_metal.set_fast_signals) {
-          g_metal.set_fast_signals(now.fast_signals);
+        if (metal && g_metal.set_sync) {
+          g_metal.set_sync(now.early_signals, now.old_sync);
         }
       };
       apply();

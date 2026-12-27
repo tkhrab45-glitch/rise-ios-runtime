@@ -48,7 +48,9 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
   const uint64_t buffers = timing.command_buffers.load(std::memory_order_relaxed);
   REXGPU_INFO("Metal: per frame, waits:{} {:.0f} render passes, {:.1f} command buffers, signals {}",
               text, double(passes - last_passes) / frames, double(buffers - last_buffers) / frames,
-              timing.hold_all_signals.load() ? "held" : "fast");
+              !timing.hold_all_signals.load() ? "early"
+              : timing.block_polls.load()     ? "held, polls wait"
+                                              : "held");
   last_passes = passes;
   last_buffers = buffers;
 }
@@ -61,8 +63,9 @@ extern "C" __attribute__((visibility("default"))) uint64_t RexMetalGpuWaitNanose
                   1e9 / double(xe::Clock::QueryHostTickFrequency()));
 }
 
-extern "C" __attribute__((visibility("default"))) void RexMetalSetFastSignals(bool fast) {
-  xe::gpu::metal::gpu_timing.hold_all_signals.store(!fast, std::memory_order_relaxed);
+extern "C" __attribute__((visibility("default"))) void RexMetalSetSync(bool early, bool block) {
+  xe::gpu::metal::gpu_timing.hold_all_signals.store(!early, std::memory_order_relaxed);
+  xe::gpu::metal::gpu_timing.block_polls.store(block, std::memory_order_relaxed);
 }
 """
 open(path, "w").write(text)
