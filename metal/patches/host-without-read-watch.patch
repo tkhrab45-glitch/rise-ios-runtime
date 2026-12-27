@@ -513,10 +513,21 @@ index bb46dcbb9..0aa1e1bc7 100644
      if (!adaptive_fence_tests_.empty()) {
        AdaptiveJudgeFenceTests();
 diff --git a/src/xenia/gpu/metal/metal_command_processor.h b/src/xenia/gpu/metal/metal_command_processor.h
-index ffed40489..b765cae03 100644
+index ffed40489..4366c01f5 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.h
 +++ b/src/xenia/gpu/metal/metal_command_processor.h
-@@ -446,7 +446,15 @@ class MetalCommandProcessor : public CommandProcessor,
+@@ -395,6 +395,10 @@ class MetalCommandProcessor : public CommandProcessor,
+                                        bool gpu_written = false,
+                                        uint8_t** mapping_out = nullptr,
+                                        uint64_t* gpu_address_out = nullptr);
++  // Has the GPU put the constants of the stage's shader that it writes itself
++  // into their places in the constant buffer, before the open submission.
++  void CopyGpuConstants(uint32_t stage, MTL::Buffer* buffer, uint32_t offset,
++                        uint32_t size);
+   MTL::Buffer* null_buffer() const { return null_buffer_; }
+   // Changes whenever the resources declared on the render encoder are
+   // forgotten (a new encoder, or none), so equal values across draws mean that
+@@ -446,7 +450,11 @@ class MetalCommandProcessor : public CommandProcessor,
    void OnGuestWaitBegin() override;
    void OnGuestWaitEnd() override;
    void AwaitGpuWritesBeforeGuestRead() override;
@@ -525,10 +536,6 @@ index ffed40489..b765cae03 100644
 +                        int site = __builtin_LINE()) override;
 +  bool LoadGpuWrittenConstants(uint32_t index, uint32_t address,
 +                               uint32_t size_dwords);
-+  // Has the GPU put the constants of the stage's shader that it writes itself
-+  // into their places in the constant buffer, before the open submission.
-+  void CopyGpuConstants(uint32_t stage, MTL::Buffer* buffer, uint32_t offset,
-+                        uint32_t size);
 +  bool PollsBlockOnHeldSignals() const;
    uint64_t GetHeldGpuWritesSubmission() override;
    void SubmitBeforeShortMemoryPoll() override { PrepareForWait(); }
