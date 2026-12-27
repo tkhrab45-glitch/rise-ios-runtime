@@ -1,5 +1,63 @@
+diff --git a/src/xenia/gpu/command_processor.cc b/src/xenia/gpu/command_processor.cc
+index 3b1502a31..28bfbe4b7 100644
+--- a/src/xenia/gpu/command_processor.cc
++++ b/src/xenia/gpu/command_processor.cc
+@@ -646,6 +646,8 @@ void CommandProcessor::WorkerThreadMain() {
+       // event is too high.
+       PrepareForWait();
+       OnGuestWaitBegin();
++      const uint64_t wait_start_ticks = xe::Clock::QueryHostTickCount();
++      const bool wait_held = !held_guest_signals_.empty();
+       uint32_t loop_count = 0;
+       do {
+         // If we spin around too much, revert to a "low-power" state.
+@@ -668,6 +670,7 @@ void CommandProcessor::WorkerThreadMain() {
+       } while (worker_running_ && !HasPendingFunctions() &&
+                (write_ptr_index == 0xBAADF00D ||
+                 read_ptr_index_ == write_ptr_index));
++      guest_wait_report.Add(false, wait_held, wait_start_ticks);
+       OnGuestWaitEnd();
+       ReturnFromWait();
+       if (!worker_running_ || HasPendingFunctions()) {
+diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
+index 115804cde..75facff42 100644
+--- a/src/xenia/gpu/command_processor.h
++++ b/src/xenia/gpu/command_processor.h
+@@ -26,6 +26,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "xenia/base/clock.h"
+ #include "xenia/base/math.h"
+ #include "xenia/base/ring_buffer.h"
+ #include "xenia/gpu/frame_effects.h"
+@@ -120,6 +121,24 @@ enum class GammaRampType {
+   kPWL,
+ };
+ 
++// Time the command processor thread waited for the guest: with an empty ring
++// or at a memory or register poll, each with guest signals held back until the
++// GPU is done or without.
++struct GuestWaitReport {
++  std::atomic<uint64_t> ticks[2][2]{};
++  std::atomic<uint64_t> count[2][2]{};
++  // The last one polled.
++  std::atomic<uint32_t> poll_address{0};
++  std::atomic<uint32_t> poll_info{0};
++
++  void Add(bool poll, bool held, uint64_t start_ticks) {
++    ticks[poll][held].fetch_add(xe::Clock::QueryHostTickCount() - start_ticks,
++                                std::memory_order_relaxed);
++    count[poll][held].fetch_add(1, std::memory_order_relaxed);
++  }
++};
++inline GuestWaitReport guest_wait_report;
++
+ class CommandProcessor {
+  public:
+   using ReportHandle = uint32_t;
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
-index 491d8a014..dad641823 100644
+index 491d8a014..7a80b9c50 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
 +++ b/src/xenia/gpu/metal/metal_pipeline_cache.cc
 @@ -7,6 +7,7 @@
@@ -46,7 +104,46 @@ index 491d8a014..dad641823 100644
    // At most once a second each.
    const int64_t now = GetSteadyTimeNs();
    int64_t& last_log_ns = inexact_draw_last_log_ns_[size_t(kind)];
-@@ -1167,7 +1175,8 @@ void MetalPipelineCache::UpdateThreadLimitLocked() {
+@@ -486,6 +494,8 @@ MTL::Function* MetalPipelineCache::GetPipelineFunction(
+       description.loop_constants[pixel]);
+   set(SpirvShaderTranslator::kFetchStateFiniteMultiplyBinding,
+       description.finite_multiply_state[pixel]);
++  states[SpirvShaderTranslator::kFetchStateFiniteMultiplyBinding * 4 + 2] =
++      (description.dynamic_bools >> uint32_t(pixel)) & 1;
+   set(SpirvShaderTranslator::kFetchStateTextureScaleBinding,
+       description.texture_scale_bits[pixel]);
+   set(SpirvShaderTranslator::kFetchStateTextureDecodeBinding,
+@@ -709,6 +719,16 @@ void MetalPipelineCache::SetGeneralFiniteMultiplyState(
+     if (required & SpirvShaderTranslator::kFiniteMultiplyFloatConstants) {
+       state[1] = 1;
+     }
++    const auto& bools = request.translations[pixel]
++                            ->shader()
++                            .constant_register_map()
++                            .bool_bitmap;
++    if (std::any_of(std::begin(bools), std::end(bools),
++                    [](uint32_t bits) { return bits != 0; })) {
++      std::memset(request.description.bool_constants[pixel], 0,
++                  sizeof(request.description.bool_constants[pixel]));
++      request.description.dynamic_bools |= 1u << uint32_t(pixel);
++    }
+   }
+ }
+ 
+@@ -1013,6 +1033,12 @@ const char* MetalPipelineCache::QueueStoredPipeline(
+       return "belonging to another specialization configuration";
+     }
+   }
++  if (!description.general_exists) {
++    // From when every set of bool constants had a pipeline of its own. Many of
++    // those become the same one here, which is queued once.
++    SetGeneralFiniteMultiplyState(request);
++    request.description.general_exists = true;
++  }
+ 
+   request.pipeline_key = request.description.GetHash();
+ 
+@@ -1167,7 +1193,8 @@ void MetalPipelineCache::UpdateThreadLimitLocked() {
    // Whatever is waiting for the compile threads leaves the CPU to them.
    const size_t limit = (boost_held_ || awaiting_storage_) && boost_allowed_
                             ? cores
@@ -56,7 +153,7 @@ index 491d8a014..dad641823 100644
    creation_queue_.SetActiveThreadLimit(limit);
    XELOGI("Metal: {} shader/pipeline compile thread(s)", limit);
  }
-@@ -1206,8 +1215,10 @@ void MetalPipelineCache::AwaitStorageCompiles() {
+@@ -1206,8 +1233,10 @@ void MetalPipelineCache::AwaitStorageCompiles() {
  }
  
  void MetalPipelineCache::AwaitPendingPipeline() {
@@ -67,7 +164,15 @@ index 491d8a014..dad641823 100644
  }
  
  SpirvShader* MetalPipelineCache::LoadShader(xenos::ShaderType shader_type,
-@@ -1646,6 +1657,40 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
+@@ -1486,6 +1515,7 @@ void MetalPipelineCache::PopulatePipelineCompileRequest(
+   description.fragment_fetch_states_specialized =
+       UsesFetchStateConstants(pixel_translation);
+   description.finite_multiply_enabled = true;
++  description.general_exists = true;
+   for (bool is_pixel : {false, true}) {
+     if (!description.FetchStatesSpecialized(is_pixel)) {
+       continue;
+@@ -1646,6 +1676,40 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
      return built;
    }
  
@@ -108,7 +213,7 @@ index 491d8a014..dad641823 100644
    if (request.description.finite_multiply_state[0][1] & ~UINT32_C(1)) {
      // A pipeline for what the draws of the vertex shader have proven. It's
      // never waited for: built behind the draws, and until it's there the draw
-@@ -1690,10 +1735,82 @@ bool MetalPipelineCache::BuildPipelineForPass(
+@@ -1690,10 +1754,83 @@ bool MetalPipelineCache::BuildPipelineForPass(
        regs, MetalRenderTargetCache::PassFormats(textures), request);
    // The one for what the draws have proven is never waited for.
    request.description.finite_multiply_state[0][1] &= 1;
@@ -169,6 +274,7 @@ index 491d8a014..dad641823 100644
 +        break;
 +      case PipelineReport::kBools:
 +        std::memset(rest.bool_constants, 0, sizeof(rest.bool_constants));
++        rest.dynamic_bools = 0;
 +        break;
 +      case PipelineReport::kLoops:
 +        std::memset(rest.loop_constants, 0, sizeof(rest.loop_constants));
@@ -191,7 +297,7 @@ index 491d8a014..dad641823 100644
  MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
      const PipelineCompileRequest& request, PipelineUse use,
      PipelineCompileStatus* compile_status_out) {
-@@ -1701,7 +1818,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1701,7 +1838,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
    const bool draw = use == PipelineUse::kDraw;
    const bool allow_async =
        use == PipelineUse::kStorage ||
@@ -200,7 +306,7 @@ index 491d8a014..dad641823 100644
    const CompilePriority priority =
        request.translations[1]
            ? (draw ? kPriorityDraw : kPriorityStored)
-@@ -1710,6 +1827,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1710,6 +1847,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
    std::unique_lock<std::mutex> lock(async_compile_mutex_);
    PipelineEntry& entry = pipelines_[key];
    if (entry.status == PipelineCompileStatus::kNotQueued) {
@@ -208,7 +314,7 @@ index 491d8a014..dad641823 100644
      if (use != PipelineUse::kStorage && storage_writer_.is_active() &&
          // This synthetic fragment has no guest microcode to reconstruct at
          // cache warm-up. Keep its PSO in memory and rebuild it on demand.
-@@ -1738,8 +1856,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1738,8 +1876,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
        creation_queue_.PushUnordered(request, priority);
      } else {
        lock.unlock();
@@ -219,7 +325,7 @@ index 491d8a014..dad641823 100644
        lock.lock();
        entry.status = pipeline ? PipelineCompileStatus::kReady
                                : PipelineCompileStatus::kFailed;
-@@ -1749,8 +1869,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1749,8 +1889,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
      if (!allow_async) {
        // Most likely queued by the storage load, behind the rest of the rebuild.
        lock.unlock();
@@ -231,7 +337,7 @@ index 491d8a014..dad641823 100644
      } else if (entry.priority < priority) {
        entry.priority = priority;
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.h b/src/xenia/gpu/metal/metal_pipeline_cache.h
-index 41cd96581..5fdd579d9 100644
+index 41cd96581..cb0079fae 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.h
 +++ b/src/xenia/gpu/metal/metal_pipeline_cache.h
 @@ -19,6 +19,7 @@
@@ -250,7 +356,22 @@ index 41cd96581..5fdd579d9 100644
  #include "xenia/gpu/metal/metal_command_processor.h"
  #include "xenia/gpu/metal/metal_pipeline_archive.h"
  #include "xenia/gpu/metal/metal_shader.h"
-@@ -414,6 +416,21 @@ class MetalPipelineCache : private GuestSpirvShaderCache::Host {
+@@ -109,7 +111,13 @@ class MetalPipelineCache : private GuestSpirvShaderCache::Host {
+     // Set when a stage has finite multiply requirements: they come from the
+     // one-sided analysis.
+     uint32_t finite_multiply_one_sided : 1;
+-    uint32_t padding : 16;  // 32
++    // For vertex and pixel, whether the shader reads its bool constants from
++    // the draw's buffer, with bool_constants zeroed.
++    uint32_t dynamic_bools : 2;
++    // Set since there are pipelines for any bool constants. One stored without
++    // it stands for the general pipeline of its shaders.
++    uint32_t general_exists : 1;
++    uint32_t padding : 13;  // 32
+ 
+     // Increment when the layout or its meaning changes.
+     static constexpr uint32_t kVersion = 0x20261110;
+@@ -414,6 +422,21 @@ class MetalPipelineCache : private GuestSpirvShaderCache::Host {
    };
    std::unordered_map<uint64_t, PipelineEntry> pipelines_;
  
@@ -354,3 +475,84 @@ index 000000000..1c8c652e1
 +}  // namespace xe
 +
 +#endif  // XENIA_GPU_METAL_METAL_PIPELINE_REPORT_H_
+diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
+index 485331544..b17a348ce 100644
+--- a/src/xenia/gpu/pm4_command_processor_implement.h
++++ b/src/xenia/gpu/pm4_command_processor_implement.h
+@@ -1049,6 +1049,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
+   }
+   bool submitted_memory_producers = false;
+   bool waiting = false;
++  uint64_t wait_start_ticks = 0;
++  bool wait_held = false;
+   uint32_t polls = 0;
+ 
+   bool poll_woken = false;
+@@ -1096,6 +1098,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
+     if (!matched) {
+       if (!waiting) {
+         waiting = true;
++        wait_start_ticks = xe::Clock::QueryHostTickCount();
++        wait_held = !held_guest_signals_.empty();
+         OnGuestWaitBegin();
+       }
+       // The guest may be waiting for a held-back signal before it writes what
+@@ -1176,6 +1180,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
+     }
+   } while (!matched);
+   if (waiting) {
++    guest_wait_report.Add(true, wait_held, wait_start_ticks);
++    guest_wait_report.poll_address.store(poll_reg_addr,
++                                         std::memory_order_relaxed);
++    guest_wait_report.poll_info.store(wait_info, std::memory_order_relaxed);
+     OnGuestWaitEnd();
+   }
+ 
+diff --git a/src/xenia/gpu/spirv_shader_translator.cc b/src/xenia/gpu/spirv_shader_translator.cc
+index a8e26f613..b9bfe4068 100644
+--- a/src/xenia/gpu/spirv_shader_translator.cc
++++ b/src/xenia/gpu/spirv_shader_translator.cc
+@@ -799,6 +799,8 @@ void SpirvShaderTranslator::StartTranslation() {
+       if (constants.bool_bitmap[i]) {
+         fetch_state_bindings |= UINT64_C(1)
+                                 << (kFetchStateBoolConstantsBinding + (i >> 2));
++        // Whether they are read from the buffer instead (LoadBoolConstant).
++        fetch_state_bindings |= UINT64_C(1) << kFetchStateFiniteMultiplyBinding;
+       }
+     }
+     uint32_t loops = constants.loop_bitmap;
+@@ -4739,10 +4741,7 @@ spv::Id SpirvShaderTranslator::LoadBoolConstant(uint32_t bool_constant_index) {
+   spv::Id bool_constants_specialized =
+       main_fetch_state_[kFetchStateBoolConstantsBinding +
+                         (bool_constant_index >> 7)];
+-  if (bool_constants_specialized != spv::NoResult) {
+-    bool_constant_scalar = builder_->createCompositeExtract(
+-        bool_constants_specialized, type_uint_, (bool_constant_index >> 5) & 3);
+-  } else {
++  {
+     id_vector_temp_.clear();
+     // Bool constants (member 0).
+     id_vector_temp_.push_back(const_int_0_);
+@@ -4758,6 +4757,22 @@ spv::Id SpirvShaderTranslator::LoadBoolConstant(uint32_t bool_constant_index) {
+                                  uniform_bool_loop_constants_, id_vector_temp_),
+                              spv::NoPrecision);
+   }
++  if (bool_constants_specialized != spv::NoResult) {
++    // Compiled in, unless z of the finite multiply state says that one shader
++    // is for every set of them. That is compiled in too, so one side of the
++    // selection goes away.
++    bool_constant_scalar = builder_->createTriOp(
++        spv::OpSelect, type_uint_,
++        builder_->createBinOp(
++            spv::OpINotEqual, type_bool_,
++            builder_->createCompositeExtract(
++                main_fetch_state_[kFetchStateFiniteMultiplyBinding], type_uint_,
++                2),
++            const_uint_0_),
++        bool_constant_scalar,
++        builder_->createCompositeExtract(bool_constants_specialized, type_uint_,
++                                         (bool_constant_index >> 5) & 3));
++  }
+   return builder_->createBinOp(
+       spv::OpINotEqual, type_bool_,
+       builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, bool_constant_scalar,

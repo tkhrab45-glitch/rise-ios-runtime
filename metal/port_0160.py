@@ -82,6 +82,26 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
   const uint64_t skipped = report.skipped_draws.load(std::memory_order_relaxed);
   REXGPU_INFO("Metal: draws stopped for{} skipped draws {}", stalls, skipped - last_skipped);
   last_skipped = skipped;
+  // Why the command processor thread had nothing to do.
+  static uint64_t last_guest_ticks[2][2];
+  static uint64_t last_guest_counts[2][2];
+  auto& guest = xe::gpu::guest_wait_report;
+  std::string idle;
+  for (size_t poll = 0; poll < 2; ++poll) {
+    for (size_t held = 0; held < 2; ++held) {
+      const uint64_t ticks = guest.ticks[poll][held].load(std::memory_order_relaxed);
+      const uint64_t count = guest.count[poll][held].load(std::memory_order_relaxed);
+      idle += fmt::format(" {}{} {:.1f} ms in {:.1f},", poll ? "poll" : "no commands",
+                          held ? " with held signals" : "",
+                          double(ticks - last_guest_ticks[poll][held]) * tick_ms / frames,
+                          double(count - last_guest_counts[poll][held]) / frames);
+      last_guest_ticks[poll][held] = ticks;
+      last_guest_counts[poll][held] = count;
+    }
+  }
+  REXGPU_INFO("Metal: command thread idle per frame:{} last poll {:08X} info {:X}", idle,
+              guest.poll_address.load(std::memory_order_relaxed),
+              guest.poll_info.load(std::memory_order_relaxed));
   std::string parts;
   for (size_t i = 0; i < Report::kPartCount; ++i) {
     parts += fmt::format(" {} {},", Report::kPartNames[i],
