@@ -1,5 +1,5 @@
 diff --git a/src/xenia/gpu/metal/metal_command_processor.cc b/src/xenia/gpu/metal/metal_command_processor.cc
-index 866a9a802..7799839ba 100644
+index 866a9a802..2ef0f10fc 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.cc
 +++ b/src/xenia/gpu/metal/metal_command_processor.cc
 @@ -1108,6 +1108,11 @@ bool MetalCommandProcessor::SetupContext() {
@@ -14,7 +14,7 @@ index 866a9a802..7799839ba 100644
  
    // Initialize primitive processor (index/primitive conversion like D3D12).
    primitive_processor_ = std::make_unique<MetalPrimitiveProcessor>(
-@@ -1300,6 +1305,13 @@ uint64_t MetalCommandProcessor::GetHeldGpuWritesSubmission() {
+@@ -1300,6 +1305,16 @@ uint64_t MetalCommandProcessor::GetHeldGpuWritesSubmission() {
    // Output a read watch guards makes a CPU access of it wait instead: held
    // behind the rest only (not watchable), and behind all of it again once the
    // watch has given up.
@@ -22,9 +22,58 @@ index 866a9a802..7799839ba 100644
 +    // The GPU reads guest RAM in place, and a title that takes a signal as the
 +    // end of a frame's work reuses the memory that work reads. So a signal
 +    // follows all of the work recorded before it, not the resolves alone.
++    if (!gpu_timing.hold_all_signals.load(std::memory_order_relaxed)) {
++      return 0;
++    }
 +    uint64_t recorded = submission_current_;
 +    return recorded > GetCompletedSubmission() ? recorded : 0;
 +  }
    uint64_t submission =
        !resolve_read_watch_disabled_.load(std::memory_order_relaxed)
            ? resolve_unwatched_last_submission_
+@@ -2205,6 +2220,7 @@ MTL::CommandBuffer* MetalCommandProcessor::CreateAccountedCommandBuffer(
+   }
+   if (command_buffer) {
+     ++command_buffer_kind_counts_[size_t(kind)];
++    gpu_timing.command_buffers.fetch_add(1, std::memory_order_relaxed);
+     SCOPE_profile_cpu_i("gpu", "MetalCommandProcessor::AddGpuTimeHandler");
+     AddGpuTimeHandler(command_buffer);
+   }
+@@ -2311,6 +2327,10 @@ void MetalCommandProcessor::NoteGpuWait(GpuWaitReason reason,
+                                         int64_t wait_start_ns) {
+   frame_gpu_wait_ns_[size_t(reason)] += GetSteadyTimeNs() - wait_start_ns;
+   ++frame_gpu_wait_counts_[size_t(reason)];
++  gpu_timing.reason_ns[size_t(reason)].fetch_add(
++      GetSteadyTimeNs() - wait_start_ns, std::memory_order_relaxed);
++  gpu_timing.reason_counts[size_t(reason)].fetch_add(
++      1, std::memory_order_relaxed);
+ }
+ 
+ void MetalCommandProcessor::CommitAndAwait(MTL::CommandBuffer* command_buffer,
+@@ -5023,6 +5043,7 @@ void MetalCommandProcessor::EndRenderEncoder() {
+   current_render_encoder_ = nullptr;
+   render_enc_.Attach(nullptr, nullptr);
+   ++command_buffer_render_passes_;
++  gpu_timing.render_passes.fetch_add(1, std::memory_order_relaxed);
+   if (current_render_pass_descriptor_) {
+     current_render_pass_descriptor_->release();
+     current_render_pass_descriptor_ = nullptr;
+diff --git a/src/xenia/gpu/metal/metal_compile_activity.h b/src/xenia/gpu/metal/metal_compile_activity.h
+index 0cb6a4329..99880c33f 100644
+--- a/src/xenia/gpu/metal/metal_compile_activity.h
++++ b/src/xenia/gpu/metal/metal_compile_activity.h
+@@ -115,6 +115,14 @@ struct GpuTiming {
+   // for a submission to complete, or for the queue to hand out a command buffer
+   // while all of them are in flight.
+   std::atomic<uint64_t> wait_ticks{0};
++  // Waits by reason, in the order of MetalCommandProcessor::GpuWaitReason.
++  std::atomic<uint64_t> reason_ns[16]{};
++  std::atomic<uint64_t> reason_counts[16]{};
++  std::atomic<uint64_t> render_passes{0};
++  std::atomic<uint64_t> command_buffers{0};
++  // Whether a host without read watches holds a guest signal behind all of the
++  // work recorded before it (safe), or only behind memory export output.
++  std::atomic<bool> hold_all_signals{true};
+ };
+ 
+ inline GpuTiming gpu_timing;

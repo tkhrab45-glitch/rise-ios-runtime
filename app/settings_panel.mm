@@ -27,7 +27,7 @@ const Row kRows[] = {
     {@"background_shaders", @"เตรียม shader เบื้องหลัง (กระตุกน้อยลง แต่บางอย่างอาจโผล่ช้า)",
      Kind::kSwitch, 0, 0, 1, true, true},
     {@"vulkan", @"ใช้ Vulkan แทน Metal (ช้ากว่า)", Kind::kSwitch, 0, 0, 1, true, true},
-    {@"copy_memory", @"ทดสอบ: Metal อ่านแรมจากสำเนา", Kind::kSwitch, 0, 0, 1, true, true},
+    {@"fast_signals", @"ทดสอบ: สัญญาณเร็ว (อาจลื่นขึ้น แต่ภาพอาจแตก)", Kind::kSwitch, 0, 0, 1, false, true},
 };
 
 float Value(NSString* key) {
@@ -48,7 +48,7 @@ PlayerSettings LoadPlayerSettings() {
   return {
       .vulkan = Value(@"vulkan") != 0,
       .background_shaders = Value(@"background_shaders") != 0,
-      .copy_memory = Value(@"copy_memory") != 0,
+      .fast_signals = Value(@"fast_signals") != 0,
       .fill = Value(@"fill") != 0,
       .show_status = Value(@"show_status") != 0,
       .show_controls = Value(@"show_controls") != 0,

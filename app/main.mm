@@ -63,6 +63,7 @@ struct MetalDriver {
   uint64_t (*backlog)() = nullptr;
   bool (*prebuild)(uint64_t*, uint64_t*) = nullptr;
   bool (*set_fill)(bool) = nullptr;
+  void (*set_fast_signals)(bool) = nullptr;
 };
 MetalDriver g_metal;
 
@@ -92,6 +93,7 @@ void FindMetalDriver() {
   find(g_metal.backlog, "RexMetalShaderBacklog");
   find(g_metal.prebuild, "RexMetalShaderPrebuildProgress");
   find(g_metal.set_fill, "RexMetalSetFillDisplay");
+  find(g_metal.set_fast_signals, "RexMetalSetFastSignals");
 }
 
 class RiseApp final : public rex::app::TitleApp {
@@ -195,17 +197,16 @@ int main(int argc, char** argv) {
         "--gpu.xenos.readback_resolve=fast",
         "--gpu.xenos.readback_resolve_max_kb=8",
         "--gpu.xenos.readback_memexport_fast=false",
-        // About a tenth of a second, so that a slow frame does not leave the device without sound.
         "--apu.max_queued_frames=8",
         "--apu.force_stereo=true",
         "--apu.gain=" + std::to_string(player.volume),
     };
-    // The game reads what vertex shaders export, so the renderer waits for that output.
+    // The renderer does not stop for what shaders export: the signals that tell the game about it
+    // are held until the GPU is done.
     std::string metal_options =
         std::string("--async_shader_compilation=") + (player.background_shaders ? "true" : "false") +
-        " --shared_memory_zero_copy=" + (player.copy_memory ? "false" : "true") +
         " --metal_prebuild_stored_pipelines=true "
-        "--memexport_await_vertex_exports=true";
+        "--memexport_await_vertex_exports=false --memexport_await_pixel_exports=false";
     // One setting per line, for tests without a new build. "metal:--name=value" is an option of the
     // Metal driver.
     if (std::ifstream file(documents + "/settings.txt"); file) {
@@ -258,6 +259,9 @@ int main(int argc, char** argv) {
         (void)rex::GetSettingsRegistry().SetText("apu.gain", std::to_string(now.volume));
         if (metal && g_metal.set_fill) {
           g_metal.set_fill(now.fill);
+        }
+        if (metal && g_metal.set_fast_signals) {
+          g_metal.set_fast_signals(now.fast_signals);
         }
       };
       apply();
