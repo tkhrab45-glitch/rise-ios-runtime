@@ -69,3 +69,12 @@ extern "C" __attribute__((visibility("default"))) void RexMetalSetSync(bool earl
 }
 """
 open(path, "w").write(text)
+
+# XeniOS 2.4.7 asks the kernel for the title too.
+import os
+shim = os.path.join(os.path.dirname(path), "shim/xenia/kernel/kernel_state.h")
+text = open(shim).read()
+place = "  uint32_t GetIdleProcess() const { return 0; }\n"
+assert text.count(place) == 1
+open(shim, "w").write(
+    text.replace(place, place + "  uint32_t title_id() const { return gpu_host()->TitleId(); }\n"))

@@ -14,7 +14,8 @@ jobs:
     timeout-minutes: 180
     env:
       REXGLUE_TAG: v0.16.0
-      XENIOS_COMMIT: da4deaf8a
+      # XeniOS 2.4.7
+      XENIOS_COMMIT: fa4ca2ec0
       DRIVER_REPO: https://github.com/ibuhs/AmazingSpidermaniOS
     steps:
       - uses: actions/checkout@v4

@@ -1,8 +1,8 @@
 diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
-index e6573516c..6e42d1cca 100644
+index dbc9886ca..ded63f14d 100644
 --- a/src/xenia/gpu/command_processor.h
 +++ b/src/xenia/gpu/command_processor.h
-@@ -262,6 +262,9 @@ class CommandProcessor {
+@@ -286,6 +286,9 @@ class CommandProcessor {
    // RAM yet, where signals aren't held behind it (output under a read watch).
    // The read then sees it, and the write lands over it.
    virtual void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length) {}
@@ -13,10 +13,10 @@ index e6573516c..6e42d1cca 100644
    // TakeMemexportSignalSubmission covers - fences and interrupts are held back
    // behind, or 0 if it has completed.
 diff --git a/src/xenia/gpu/metal/metal_command_processor.cc b/src/xenia/gpu/metal/metal_command_processor.cc
-index 866a9a802..f3c7ba518 100644
+index bb46dcbb9..491b4b264 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.cc
 +++ b/src/xenia/gpu/metal/metal_command_processor.cc
-@@ -789,6 +789,7 @@ void MetalCommandProcessor::NoteMemexportRangesWritten() {
+@@ -859,6 +859,7 @@ void MetalCommandProcessor::NoteMemexportRangesWritten() {
    for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
      uint32_t base_bytes = memexport_range.base_address_dwords << 2;
      shared_memory_->RangeWrittenByGpu(base_bytes, memexport_range.size_bytes);
@@ -24,7 +24,7 @@ index 866a9a802..f3c7ba518 100644
      if (watch && memexport_range.size_bytes &&
          base_bytes < SharedMemory::kBufferSize) {
        memexport_watch_pending_.emplace_back(
-@@ -1108,6 +1109,11 @@ bool MetalCommandProcessor::SetupContext() {
+@@ -1222,6 +1223,11 @@ bool MetalCommandProcessor::SetupContext() {
    InitResolveReadWatch();
    resolve_read_callback_ = memory_->RegisterPhysicalMemoryReadCallback(
        ResolveReadCallbackThunk, this);
@@ -36,7 +36,7 @@ index 866a9a802..f3c7ba518 100644
  
    // Initialize primitive processor (index/primitive conversion like D3D12).
    primitive_processor_ = std::make_unique<MetalPrimitiveProcessor>(
-@@ -1300,6 +1306,16 @@ uint64_t MetalCommandProcessor::GetHeldGpuWritesSubmission() {
+@@ -1445,6 +1451,16 @@ uint64_t MetalCommandProcessor::GetHeldGpuWritesSubmission() {
    // Output a read watch guards makes a CPU access of it wait instead: held
    // behind the rest only (not watchable), and behind all of it again once the
    // watch has given up.
@@ -53,7 +53,7 @@ index 866a9a802..f3c7ba518 100644
    uint64_t submission =
        !resolve_read_watch_disabled_.load(std::memory_order_relaxed)
            ? resolve_unwatched_last_submission_
-@@ -1663,8 +1679,79 @@ void MetalCommandProcessor::NoteWatchedGpuWrite(uint32_t address,
+@@ -1817,8 +1833,79 @@ void MetalCommandProcessor::NoteWatchedGpuWrite(uint32_t address,
        std::max(watched_gpu_writes_page_max_, (address + length - 1) >> 12);
  }
  
@@ -133,15 +133,15 @@ index 866a9a802..f3c7ba518 100644
    if (watched_gpu_writes_page_min_ > watched_gpu_writes_page_max_ || !length) {
      return 0;
    }
-@@ -2205,6 +2292,7 @@ MTL::CommandBuffer* MetalCommandProcessor::CreateAccountedCommandBuffer(
-   }
-   if (command_buffer) {
+@@ -2422,6 +2509,7 @@ MTL::CommandBuffer* MetalCommandProcessor::CreateAccountedCommandBuffer(
      ++command_buffer_kind_counts_[size_t(kind)];
-+    gpu_timing.command_buffers.fetch_add(1, std::memory_order_relaxed);
      SCOPE_profile_cpu_i("gpu", "MetalCommandProcessor::AddGpuTimeHandler");
-     AddGpuTimeHandler(command_buffer);
+     AddGpuTimeHandler(command_buffer, kind);
++    gpu_timing.command_buffers.fetch_add(1, std::memory_order_relaxed);
    }
-@@ -2311,6 +2399,10 @@ void MetalCommandProcessor::NoteGpuWait(GpuWaitReason reason,
+   return command_buffer;
+ }
+@@ -2549,6 +2637,10 @@ void MetalCommandProcessor::NoteGpuWait(GpuWaitReason reason,
                                          int64_t wait_start_ns) {
    frame_gpu_wait_ns_[size_t(reason)] += GetSteadyTimeNs() - wait_start_ns;
    ++frame_gpu_wait_counts_[size_t(reason)];
@@ -152,7 +152,7 @@ index 866a9a802..f3c7ba518 100644
  }
  
  void MetalCommandProcessor::CommitAndAwait(MTL::CommandBuffer* command_buffer,
-@@ -4444,6 +4536,7 @@ bool MetalCommandProcessor::IssueCopy() {
+@@ -4813,6 +4905,7 @@ bool MetalCommandProcessor::IssueCopy() {
    // read once a fence or interrupt tells it the GPU got past the resolve.
    if (shared_memory_->is_zero_copy()) {
      resolve_last_submission_ = submission_current_;
@@ -160,7 +160,15 @@ index 866a9a802..f3c7ba518 100644
      // With the read watch, a CPU access of the output waits for this
      // submission instead, so guest signals needn't
      // (GetHeldGpuWritesSubmission).
-@@ -5023,6 +5116,7 @@ void MetalCommandProcessor::EndRenderEncoder() {
+@@ -5116,6 +5209,7 @@ MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
+   ++submission_current_;
+   ++command_buffer_kind_counts_[size_t(next_submission_kind_)];
+   AddGpuTimeHandler(current_command_buffer_, next_submission_kind_);
++  gpu_timing.command_buffers.fetch_add(1, std::memory_order_relaxed);
+   next_submission_kind_ = CommandBufferKind::kSubmissionOther;
+   pending_completion_handlers_.fetch_add(1, std::memory_order_relaxed);
+   current_command_buffer_->addCompletedHandler(
+@@ -5611,6 +5705,7 @@ void MetalCommandProcessor::EndRenderEncoder() {
    current_render_encoder_ = nullptr;
    render_enc_.Attach(nullptr, nullptr);
    ++command_buffer_render_passes_;
@@ -169,18 +177,18 @@ index 866a9a802..f3c7ba518 100644
      current_render_pass_descriptor_->release();
      current_render_pass_descriptor_ = nullptr;
 diff --git a/src/xenia/gpu/metal/metal_command_processor.h b/src/xenia/gpu/metal/metal_command_processor.h
-index de8de22fd..4277a4d2c 100644
+index ffed40489..4b4640f85 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.h
 +++ b/src/xenia/gpu/metal/metal_command_processor.h
-@@ -355,6 +355,7 @@ class MetalCommandProcessor : public CommandProcessor,
-   void PrepareForWait() override;
+@@ -447,6 +447,7 @@ class MetalCommandProcessor : public CommandProcessor,
+   void OnGuestWaitEnd() override;
    void AwaitGpuWritesBeforeGuestRead() override;
    void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length) override;
 +  bool PollsBlockOnHeldSignals() const;
    uint64_t GetHeldGpuWritesSubmission() override;
    void SubmitBeforeShortMemoryPoll() override { PrepareForWait(); }
    void PollCompletedSubmission() override;
-@@ -1180,6 +1181,18 @@ class MetalCommandProcessor : public CommandProcessor,
+@@ -1379,6 +1380,18 @@ class MetalCommandProcessor : public CommandProcessor,
    uint32_t watched_gpu_writes_page_min_ = UINT32_MAX;
    uint32_t watched_gpu_writes_page_max_ = 0;
    void NoteWatchedGpuWrite(uint32_t address, uint32_t length);
@@ -200,12 +208,12 @@ index de8de22fd..4277a4d2c 100644
    // range, or 0.
    uint64_t UnfinishedGpuWriteSubmission(uint32_t address, uint32_t length);
 diff --git a/src/xenia/gpu/metal/metal_compile_activity.h b/src/xenia/gpu/metal/metal_compile_activity.h
-index 0cb6a4329..9a7da6c13 100644
+index 5fff08c26..a522a51bd 100644
 --- a/src/xenia/gpu/metal/metal_compile_activity.h
 +++ b/src/xenia/gpu/metal/metal_compile_activity.h
-@@ -115,6 +115,16 @@ struct GpuTiming {
-   // for a submission to complete, or for the queue to hand out a command buffer
-   // while all of them are in flight.
+@@ -131,6 +131,16 @@ struct GpuTiming {
+   // or for the queue to hand out a command buffer while all of them are in
+   // flight.
    std::atomic<uint64_t> wait_ticks{0};
 +  // Waits by reason, in the order of MetalCommandProcessor::GpuWaitReason.
 +  std::atomic<uint64_t> reason_ns[16]{};
@@ -217,14 +225,14 @@ index 0cb6a4329..9a7da6c13 100644
 +  std::atomic<bool> hold_all_signals{true};
 +  // Whether a memory poll of the command processor waits for held signals.
 +  std::atomic<bool> block_polls{false};
- };
- 
- inline GpuTiming gpu_timing;
+   // mach_absolute_time ticks the command processor thread spent waiting on the
+   // guest (CommandProcessor::OnGuestWaitBegin/End), less the GPU waits inside.
+   // One value, stored once at a wait's begin and once at its end, so a reader
 diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
-index f2db5229b..7871ac724 100644
+index 80a33cdd0..97366879e 100644
 --- a/src/xenia/gpu/pm4_command_processor_implement.h
 +++ b/src/xenia/gpu/pm4_command_processor_implement.h
-@@ -1112,7 +1112,14 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
+@@ -1109,7 +1109,14 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
          if (kApplePollPacing) {
            // Wake when the held signal's submission completes, not on the
            // guest's 1 ms poll.
