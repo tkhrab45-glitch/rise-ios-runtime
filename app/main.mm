@@ -21,6 +21,7 @@
 #include <rex/settings_registry.h>
 #include <rex/ui/ui_system.h>
 
+#import "settings_panel.h"
 #import "touch_controls.h"
 
 rex::kernel::RecompiledModule& GetRecompiledModule();
@@ -61,6 +62,7 @@ struct MetalDriver {
   uint64_t (*wait_ns)() = nullptr;
   uint64_t (*backlog)() = nullptr;
   bool (*prebuild)(uint64_t*, uint64_t*) = nullptr;
+  bool (*set_fill)(bool) = nullptr;
 };
 MetalDriver g_metal;
 
@@ -89,6 +91,7 @@ void FindMetalDriver() {
   find(g_metal.wait_ns, "RexMetalGpuWaitNanoseconds");
   find(g_metal.backlog, "RexMetalShaderBacklog");
   find(g_metal.prebuild, "RexMetalShaderPrebuildProgress");
+  find(g_metal.set_fill, "RexMetalSetFillDisplay");
 }
 
 class RiseApp final : public rex::app::TitleApp {
@@ -179,21 +182,28 @@ int main(int argc, char** argv) {
             .firstObject.fileSystemRepresentation;
     const std::string game = documents + "/rottr-game";
 
+    const PlayerSettings player = LoadPlayerSettings();
+    const bool use_metal = HasMetalDriver() && !player.vulkan;
     std::vector<std::string> settings{
         "--app.root=" + documents,
         "--title.game_root=" + game,
         "--hid.shared_pads=true",
         "--kernel.headless=true",
-        HasMetalDriver() ? "--gpu.driver=metal" : "--gpu.driver=vulkan",
+        use_metal ? "--gpu.driver=metal" : "--gpu.driver=vulkan",
         "--gpu.vulkan.async_skip_incomplete_frames=false",
         "--gpu.anisotropic_override=-1",
         "--gpu.xenos.readback_resolve=fast",
         "--gpu.xenos.readback_resolve_max_kb=8",
         "--gpu.xenos.readback_memexport_fast=false",
+        // About a tenth of a second, so that a slow frame does not leave the device without sound.
+        "--apu.max_queued_frames=20",
+        "--apu.gain=" + std::to_string(player.volume),
     };
     // The game reads what vertex shaders export, so the renderer waits for that output.
     std::string metal_options =
-        "--async_shader_compilation=false --metal_prebuild_stored_pipelines=true "
+        std::string("--async_shader_compilation=") + (player.background_shaders ? "true" : "false") +
+        " --shared_memory_zero_copy=" + (player.copy_memory ? "false" : "true") +
+        " --metal_prebuild_stored_pipelines=true "
         "--memexport_await_vertex_exports=true";
     // One setting per line, for tests without a new build. "metal:--name=value" is an option of the
     // Metal driver.
@@ -239,6 +249,29 @@ int main(int argc, char** argv) {
         host.windowScene.keyWindow.rootViewController.view.multipleTouchEnabled = YES;
       }
       UIApplication.sharedApplication.idleTimerDisabled = YES;
+
+      const auto apply = [&app, controls, metal] {
+        const PlayerSettings now = LoadPlayerSettings();
+        [controls showControls:now.show_controls opacity:now.opacity size:now.size];
+        controls.showsStatus = now.show_status;
+        (void)rex::GetSettingsRegistry().SetText("apu.gain", std::to_string(now.volume));
+        if (metal && g_metal.set_fill) {
+          g_metal.set_fill(now.fill);
+        }
+      };
+      apply();
+      TouchControls* __weak weak_controls = controls;
+      NSString* const logs = @((documents + "/logs").c_str());
+      controls.gearTapped = ^{
+        UIView* host = weak_controls.superview;
+        SettingsPanel* panel = [[SettingsPanel alloc] initWithFrame:host.bounds
+                                                              metal:HasMetalDriver()];
+        panel.logFolder = logs;
+        panel.changed = ^{
+          apply();
+        };
+        [host addSubview:panel];
+      };
 
       bool running = true;
       if (!has_game) {

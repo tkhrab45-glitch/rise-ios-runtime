@@ -127,6 +127,7 @@ constexpr Control kControls[] = {
   NSMutableArray<PadControl*>* _controls;
   UILabel* _status;
   UILabel* _message;
+  UIButton* _gear;
   SDL_JoystickID _pad;
   SDL_Joystick* _joystick;
 }
@@ -156,7 +157,19 @@ constexpr Control kControls[] = {
     _status.userInteractionEnabled = YES;
     [_status addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
                                                                           action:@selector(tapStatus)]];
+    _status.adjustsFontSizeToFitWidth = YES;
+    _status.minimumScaleFactor = 0.6;
     [self addSubview:_status];
+
+    _gear = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_gear setImage:[UIImage systemImageNamed:@"gearshape.fill"] forState:UIControlStateNormal];
+    _gear.tintColor = [UIColor colorWithWhite:1 alpha:0.8];
+    _gear.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    _gear.layer.cornerRadius = 18;
+    [_gear addTarget:self
+                  action:@selector(tapGear)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_gear];
 
     _message = [UILabel new];
     _message.font = [UIFont systemFontOfSize:15];
@@ -168,6 +181,27 @@ constexpr Control kControls[] = {
     [self addSubview:_message];
   }
   return self;
+}
+
+- (void)tapGear {
+  if (self.gearTapped) {
+    self.gearTapped();
+  }
+}
+
+- (void)showControls:(BOOL)show opacity:(CGFloat)opacity size:(CGFloat)size {
+  for (PadControl* view in _controls) {
+    view.hidden = !show;
+    view.alpha = opacity;
+    view.transform = CGAffineTransformMakeScale(size, size);
+  }
+}
+
+- (void)setShowsStatus:(BOOL)shows {
+  _status.hidden = !shows;
+}
+- (BOOL)showsStatus {
+  return !_status.hidden;
 }
 
 - (void)tapStatus {
@@ -234,7 +268,8 @@ constexpr Control kControls[] = {
         control->x < 0 ? CGRectGetMaxX(area) + control->x : CGRectGetMinX(area) + control->x,
         control->y < 0 ? CGRectGetMaxY(area) + control->y : CGRectGetMinY(area) + control->y);
   }
-  _status.frame = CGRectMake(CGRectGetMidX(area) - 190, CGRectGetMinY(area), 380, 36);
+  _status.frame = CGRectMake(CGRectGetMidX(area) - 200, CGRectGetMinY(area), 360, 36);
+  _gear.frame = CGRectMake(CGRectGetMidX(area) + 166, CGRectGetMinY(area) + 2, 36, 36);
   _message.frame = CGRectInset(area, area.size.width * 0.26, area.size.height * 0.26);
 }
 

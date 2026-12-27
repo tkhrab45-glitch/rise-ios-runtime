@@ -108,6 +108,7 @@ jobs:
           D=$PWD/driver-repo/metal-driver
           # XeniOS has this one already.
           rm "$D/patches/presenter-lost-signal.patch"
+          cp metal/patches/*.patch "$D/patches/"
           python3 metal/port_0160.py "$D/metal_driver.mm"
           bash metal/build.sh "$PWD/xenios" "$PWD/xenios/build-ios" "$D" "$PWD/src" "$PWD/rexlibs" \
             "$PWD/librexgpu-xenos-metal.dylib" 2>&1 | tee driver.log

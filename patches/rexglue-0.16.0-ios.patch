@@ -480,6 +480,31 @@ index a949d86..90da2e3 100644
    REX_SETTING(bool, readback_memexport, true,
                "Enable CPU readback of shader memexport writes. Keeps guest memory coherent and "
                "adds GPU and CPU sync cost");
+diff --git a/src/kernel/apu.cpp b/src/kernel/apu.cpp
+index 370d87f..3c970a5 100644
+--- a/src/kernel/apu.cpp
++++ b/src/kernel/apu.cpp
+@@ -1,6 +1,9 @@
+ #include "kernel/apu.h"
+ 
+ #include <algorithm>
++#if defined(__APPLE__)
++#include <pthread.h>
++#endif
+ #include <array>
+ #include <chrono>
+ #include <cstddef>
+@@ -79,6 +82,10 @@ Result<void> APU::Setup() {
+ }
+ 
+ void APU::WorkerMain() {
++#if defined(__APPLE__)
++  // The device plays on time only if this thread is not left to a busy or slow core.
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+   while (worker_running_) {
+     auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
+                                     std::chrono::milliseconds(500));
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
 index 27c3401..2b80b76 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
@@ -596,6 +621,31 @@ index 9072812..220fe83 100644
    void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
    void ClearLocked(XMA_CONTEXT_DATA* data);
    /**
+diff --git a/src/kernel/xma/decoder.cpp b/src/kernel/xma/decoder.cpp
+index 9d6ae97..11e15d4 100644
+--- a/src/kernel/xma/decoder.cpp
++++ b/src/kernel/xma/decoder.cpp
+@@ -17,6 +17,9 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/apu/audio_driver.h>
+ #include <rex/math.h>
++#if defined(__APPLE__)
++#include <pthread.h>
++#endif
+ #include <rex/ppc/mmio.h>
+ #include <rex/memory/stream.h>
+ #include <rex/string/text.h>
+@@ -100,6 +103,10 @@ X_STATUS XMADecoder::Setup() {
+ }
+ 
+ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
++#if defined(__APPLE__)
++  // The device plays on time only if this thread is not left to a busy or slow core.
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+   while (!stop.stop_requested()) {
+     bool did_work = false;
+     for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {
 diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
 index 0175ee8..2dcfd12 100644
 --- a/src/ui/sdl3/sdl3_ui_driver.cpp
