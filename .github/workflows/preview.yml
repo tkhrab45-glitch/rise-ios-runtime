@@ -5,6 +5,9 @@ on:
     paths: ["app/launcher.*", "app/settings_panel.*", "app/preview/**", ".github/workflows/preview.yml"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   pictures:
     runs-on: macos-26
@@ -34,8 +37,9 @@ jobs:
             sleep 6
             xcrun simctl io "$id" screenshot "shots/$page.png"
           done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pictures
-          path: shots
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete settings-pages --yes || true
+          gh release create settings-pages shots/*.png --draft --title "Settings pages" --notes "Pictures from the simulator."
