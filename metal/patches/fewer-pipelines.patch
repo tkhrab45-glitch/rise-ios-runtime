@@ -1,0 +1,356 @@
+diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
+index 491d8a014..dad641823 100644
+--- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
++++ b/src/xenia/gpu/metal/metal_pipeline_cache.cc
+@@ -7,6 +7,7 @@
+  ******************************************************************************
+  */
+ 
++#include "xenia/gpu/metal/metal_pipeline_report.h"
+ #include "xenia/gpu/metal/metal_pipeline_cache.h"
+ 
+ #include <algorithm>
+@@ -353,21 +354,25 @@ MetalShader::MetalTranslation* MetalPipelineCache::GetOrCreateHostTranslation(
+       EnqueueShaderCompilation(translation);
+       status = ShaderCompileStatus::kPending;
+     } else {
++      const uint64_t start_ticks = xe::Clock::QueryHostTickCount();
+       status = TranslateAndCompileHostShader(
+                    translation, guest_spirv_shader_cache_->translator())
+                    ? ShaderCompileStatus::kReady
+                    : ShaderCompileStatus::kFailed;
++      pipeline_report.shader_builds.Add(start_ticks);
+       translation->set_compile_status(status);
+     }
+   }
+   if (status == ShaderCompileStatus::kPending && !allow_async) {
+     // An earlier draw that could wait for this queued it. This caller can't.
++    const uint64_t start_ticks = xe::Clock::QueryHostTickCount();
+     creation_queue_.Expedite(
+         [translation](const CompileTask& task) {
+           const auto* queued = std::get_if<ShaderCompileRequest>(&task);
+           return queued && queued->translation == translation;
+         },
+         &guest_spirv_shader_cache_->translator());
++    pipeline_report.shader_waits.Add(start_ticks);
+     status = translation->compile_status();
+   }
+   *compile_status_out = status;
+@@ -378,6 +383,9 @@ void MetalPipelineCache::NoteInexactDraw(
+     InexactDraw kind, const MetalShader::MetalTranslation* vertex_translation,
+     const MetalShader::MetalTranslation* pixel_translation) {
+   command_processor_.NoteZPDDrawInexact();
++  if (kind != InexactDraw::kPlaceholder) {
++    pipeline_report.skipped_draws.fetch_add(1, std::memory_order_relaxed);
++  }
+   // At most once a second each.
+   const int64_t now = GetSteadyTimeNs();
+   int64_t& last_log_ns = inexact_draw_last_log_ns_[size_t(kind)];
+@@ -1167,7 +1175,8 @@ void MetalPipelineCache::UpdateThreadLimitLocked() {
+   // Whatever is waiting for the compile threads leaves the CPU to them.
+   const size_t limit = (boost_held_ || awaiting_storage_) && boost_allowed_
+                            ? cores
+-                           : std::max(cores * 3 / 4, 1u);
++                           // The recompiled game needs the cores while it runs.
++                           : std::min(std::max(cores * 3 / 4, 1u), 2u);
+   creation_queue_.SetActiveThreadLimit(limit);
+   XELOGI("Metal: {} shader/pipeline compile thread(s)", limit);
+ }
+@@ -1206,8 +1215,10 @@ void MetalPipelineCache::AwaitStorageCompiles() {
+ }
+ 
+ void MetalPipelineCache::AwaitPendingPipeline() {
++  const uint64_t start_ticks = xe::Clock::QueryHostTickCount();
+   creation_queue_.Expedite(IsPipelineTask(last_pending_pipeline_key_),
+                            &guest_spirv_shader_cache_->translator());
++  pipeline_report.pipeline_waits.Add(start_ticks);
+ }
+ 
+ SpirvShader* MetalPipelineCache::LoadShader(xenos::ShaderType shader_type,
+@@ -1646,6 +1657,40 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
+     return built;
+   }
+ 
++  // Draw with the variant that is right whatever the constants and textures of
++  // the draw are, so that a change of those doesn't need a new pipeline. The
++  // one for exactly this draw is built behind the draws, once it was wanted
++  // for long enough to be worth it.
++  if (cvars::async_shader_compilation) {
++    const uint64_t exact_key = request.pipeline_key;
++    PipelineCompileRequest general_request = request;
++    SetGeneralFiniteMultiplyState(general_request);
++    general_request.pipeline_key = general_request.description.GetHash();
++    if (general_request.pipeline_key != exact_key) {
++      VariantUse& use = variant_uses_[exact_key];
++      if (use.frames < kVariantFrames && use.last_frame != cp.frame_current_) {
++        use.last_frame = cp.frame_current_;
++        if (++use.frames == kVariantFrames) {
++          pipeline_report.specialized.fetch_add(1, std::memory_order_relaxed);
++          AcquirePipelineState(request, PipelineUse::kBackground, nullptr);
++        }
++      }
++      // One stored by an earlier run, less what the draws have proven.
++      if (request.description.finite_multiply_state[0][1] & ~UINT32_C(1)) {
++        request.description.finite_multiply_state[0][1] &= 1;
++        if (MTL::RenderPipelineState* built =
++                FindBuiltPipelineState(request.description.GetHash())) {
++          return built;
++        }
++      }
++      if (MTL::RenderPipelineState* general =
++              FindBuiltPipelineState(general_request.pipeline_key)) {
++        return general;
++      }
++    }
++    return AcquirePipelineState(general_request, PipelineUse::kDraw,
++                                compile_status_out);
++  }
+   if (request.description.finite_multiply_state[0][1] & ~UINT32_C(1)) {
+     // A pipeline for what the draws of the vertex shader have proven. It's
+     // never waited for: built behind the draws, and until it's there the draw
+@@ -1690,10 +1735,82 @@ bool MetalPipelineCache::BuildPipelineForPass(
+       regs, MetalRenderTargetCache::PassFormats(textures), request);
+   // The one for what the draws have proven is never waited for.
+   request.description.finite_multiply_state[0][1] &= 1;
++  if (cvars::async_shader_compilation) {
++    SetGeneralFiniteMultiplyState(request);
++  }
+   request.pipeline_key = request.description.GetHash();
+   return AcquirePipelineState(request, PipelineUse::kBackground, nullptr);
+ }
+ 
++void MetalPipelineCache::NotePipelineParts(
++    const PipelineDescription& description) {
++  auto note = [](std::unordered_set<uint64_t>& seen, uint64_t hash,
++                 std::atomic<uint64_t>& count) {
++    seen.insert(hash);
++    count.store(seen.size(), std::memory_order_relaxed);
++  };
++  pipeline_report.pipelines.store(pipelines_.size(), std::memory_order_relaxed);
++  if (!description.pixel_shader_hash) {
++    pipeline_report.depth_only.fetch_add(1, std::memory_order_relaxed);
++  }
++  const uint64_t shaders[2] = {description.vertex_shader_hash,
++                               description.pixel_shader_hash};
++  note(shader_pairs_, XXH3_64bits(shaders, sizeof(shaders)),
++       pipeline_report.shader_pairs);
++  for (size_t part = 0; part < PipelineReport::kPartCount; ++part) {
++    PipelineDescription rest = description;
++    switch (PipelineReport::Part(part)) {
++      case PipelineReport::kModifications:
++        rest.vertex_shader_modification = 0;
++        rest.pixel_shader_modification = 0;
++        break;
++      case PipelineReport::kFormats:
++        std::memset(rest.color_formats, 0, sizeof(rest.color_formats));
++        rest.depth_format = 0;
++        rest.stencil_format = 0;
++        rest.sample_count = 0;
++        break;
++      case PipelineReport::kBlending:
++        std::memset(rest.blendcontrol, 0, sizeof(rest.blendcontrol));
++        rest.normalized_color_mask = 0;
++        rest.shader_blend_mask = 0;
++        break;
++      case PipelineReport::kFiniteTextures:
++        rest.finite_multiply_state[0][0] = 0;
++        rest.finite_multiply_state[1][0] = 0;
++        break;
++      case PipelineReport::kFiniteConstants:
++        rest.finite_multiply_state[0][1] &= ~UINT32_C(1);
++        rest.finite_multiply_state[1][1] &= ~UINT32_C(1);
++        break;
++      case PipelineReport::kProven:
++        rest.finite_multiply_state[0][1] &= 1;
++        break;
++      case PipelineReport::kEndians:
++        std::memset(rest.vertex_fetch_endians, 0,
++                    sizeof(rest.vertex_fetch_endians));
++        break;
++      case PipelineReport::kBools:
++        std::memset(rest.bool_constants, 0, sizeof(rest.bool_constants));
++        break;
++      case PipelineReport::kLoops:
++        std::memset(rest.loop_constants, 0, sizeof(rest.loop_constants));
++        break;
++      case PipelineReport::kTextureScale:
++        std::memset(rest.texture_scale_bits, 0,
++                    sizeof(rest.texture_scale_bits));
++        break;
++      case PipelineReport::kTextureDecode:
++        std::memset(rest.texture_decode_bits, 0,
++                    sizeof(rest.texture_decode_bits));
++        break;
++      default:
++        break;
++    }
++    note(without_part_[part], rest.GetHash(), pipeline_report.without[part]);
++  }
++}
++
+ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+     const PipelineCompileRequest& request, PipelineUse use,
+     PipelineCompileStatus* compile_status_out) {
+@@ -1701,7 +1818,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+   const bool draw = use == PipelineUse::kDraw;
+   const bool allow_async =
+       use == PipelineUse::kStorage ||
+-      (cvars::async_shader_compilation && (!draw || request.translations[1]));
++      cvars::async_shader_compilation;
+   const CompilePriority priority =
+       request.translations[1]
+           ? (draw ? kPriorityDraw : kPriorityStored)
+@@ -1710,6 +1827,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+   std::unique_lock<std::mutex> lock(async_compile_mutex_);
+   PipelineEntry& entry = pipelines_[key];
+   if (entry.status == PipelineCompileStatus::kNotQueued) {
++    NotePipelineParts(request.description);
+     if (use != PipelineUse::kStorage && storage_writer_.is_active() &&
+         // This synthetic fragment has no guest microcode to reconstruct at
+         // cache warm-up. Keep its PSO in memory and rebuild it on demand.
+@@ -1738,8 +1856,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+       creation_queue_.PushUnordered(request, priority);
+     } else {
+       lock.unlock();
++      const uint64_t start_ticks = xe::Clock::QueryHostTickCount();
+       NS::SharedPtr<MTL::RenderPipelineState> pipeline =
+           CreatePipelineState(request);
++      pipeline_report.pipeline_builds.Add(start_ticks);
+       lock.lock();
+       entry.status = pipeline ? PipelineCompileStatus::kReady
+                               : PipelineCompileStatus::kFailed;
+@@ -1749,8 +1869,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+     if (!allow_async) {
+       // Most likely queued by the storage load, behind the rest of the rebuild.
+       lock.unlock();
++      const uint64_t start_ticks = xe::Clock::QueryHostTickCount();
+       creation_queue_.Expedite(IsPipelineTask(key),
+                                &guest_spirv_shader_cache_->translator());
++      pipeline_report.pipeline_waits.Add(start_ticks);
+       lock.lock();
+     } else if (entry.priority < priority) {
+       entry.priority = priority;
+diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.h b/src/xenia/gpu/metal/metal_pipeline_cache.h
+index 41cd96581..5fdd579d9 100644
+--- a/src/xenia/gpu/metal/metal_pipeline_cache.h
++++ b/src/xenia/gpu/metal/metal_pipeline_cache.h
+@@ -19,6 +19,7 @@
+ #include <mutex>
+ #include <set>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <variant>
+ #include <vector>
+@@ -27,6 +28,7 @@
+ #include "xenia/base/platform.h"
+ #include "xenia/gpu/guest_spirv_shader_cache.h"
+ #include "xenia/gpu/memexport_format_profile.h"
++#include "xenia/gpu/metal/metal_pipeline_report.h"
+ #include "xenia/gpu/metal/metal_command_processor.h"
+ #include "xenia/gpu/metal/metal_pipeline_archive.h"
+ #include "xenia/gpu/metal/metal_shader.h"
+@@ -414,6 +416,21 @@ class MetalPipelineCache : private GuestSpirvShaderCache::Host {
+   };
+   std::unordered_map<uint64_t, PipelineEntry> pipelines_;
+ 
++  // For pipeline_report, under async_compile_mutex_.
++  void NotePipelineParts(const PipelineDescription& description);
++  std::unordered_set<uint64_t> shader_pairs_;
++  std::array<std::unordered_set<uint64_t>, PipelineReport::kPartCount>
++      without_part_;
++
++  // In how many frames a draw would have used a pipeline made for exactly its
++  // constants and textures. Command thread only.
++  struct VariantUse {
++    uint64_t last_frame = UINT64_MAX;
++    uint32_t frames = 0;
++  };
++  static constexpr uint32_t kVariantFrames = 300;
++  std::unordered_map<uint64_t, VariantUse> variant_uses_;
++
+   // The last GetOrCreatePipelineState that found a built pipeline through the
+   // plain lookup, with an open pass, and what it was made of. Command thread
+   // only.
+diff --git a/src/xenia/gpu/metal/metal_pipeline_report.h b/src/xenia/gpu/metal/metal_pipeline_report.h
+new file mode 100644
+index 000000000..1c8c652e1
+--- /dev/null
++++ b/src/xenia/gpu/metal/metal_pipeline_report.h
+@@ -0,0 +1,76 @@
++// What the pipelines are made of, and what the draws waited for, for the log.
++
++#ifndef XENIA_GPU_METAL_METAL_PIPELINE_REPORT_H_
++#define XENIA_GPU_METAL_METAL_PIPELINE_REPORT_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++#include "xenia/base/clock.h"
++
++namespace xe {
++namespace gpu {
++namespace metal {
++
++struct PipelineReport {
++  // Work the command processor thread did or waited for itself, in the middle
++  // of a frame.
++  struct Wait {
++    std::atomic<uint64_t> count{0};
++    std::atomic<uint64_t> ticks{0};
++    // Since the last report, which resets it.
++    std::atomic<uint64_t> longest_ticks{0};
++
++    void Add(uint64_t start_ticks) {
++      const uint64_t elapsed = Clock::QueryHostTickCount() - start_ticks;
++      count.fetch_add(1, std::memory_order_relaxed);
++      ticks.fetch_add(elapsed, std::memory_order_relaxed);
++      if (elapsed > longest_ticks.load(std::memory_order_relaxed)) {
++        longest_ticks.store(elapsed, std::memory_order_relaxed);
++      }
++    }
++  };
++  Wait shader_builds;
++  Wait shader_waits;
++  Wait pipeline_builds;
++  Wait pipeline_waits;
++
++  // Pipelines asked for, and how many there would be if they didn't differ by
++  // one part of the description.
++  enum Part : size_t {
++    kModifications,
++    kFormats,
++    kBlending,
++    kFiniteTextures,
++    kFiniteConstants,
++    kProven,
++    kEndians,
++    kBools,
++    kLoops,
++    kTextureScale,
++    kTextureDecode,
++    kPartCount,
++  };
++  static constexpr const char* kPartNames[kPartCount] = {
++      "modifications", "formats", "blending", "finite textures",
++      "finite constants", "proven", "endians", "bools", "loops",
++      "texture scale", "texture decode"};
++  std::atomic<uint64_t> pipelines{0};
++  std::atomic<uint64_t> shader_pairs{0};
++  std::atomic<uint64_t> depth_only{0};
++  std::atomic<uint64_t> without[kPartCount]{};
++
++  // Draws skipped because a pipeline or vertex shader wasn't ready.
++  std::atomic<uint64_t> skipped_draws{0};
++  // Specialized pipelines asked for once drawn with for long enough.
++  std::atomic<uint64_t> specialized{0};
++};
++
++inline PipelineReport pipeline_report;
++
++}  // namespace metal
++}  // namespace gpu
++}  // namespace xe
++
++#endif  // XENIA_GPU_METAL_METAL_PIPELINE_REPORT_H_

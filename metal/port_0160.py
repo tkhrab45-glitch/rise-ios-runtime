@@ -56,6 +56,43 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
   REXGPU_INFO("Metal: GPU constants {}, per frame {:.1f} loads and {:.1f} copies; reads waited:{}",
               timing.gpu_constants.load() ? "on" : "off", double(loads - last_loads) / frames,
               double(copies - last_copies) / frames, sites);
+  // What the command processor thread built or waited for in the middle of frames, and what the
+  // pipelines differ by.
+  using Report = xe::gpu::metal::PipelineReport;
+  Report& report = xe::gpu::metal::pipeline_report;
+  static uint64_t last_wait_counts[4];
+  static uint64_t last_wait_ticks[4];
+  static uint64_t last_skipped = 0;
+  Report::Wait* const waits[] = {&report.shader_builds, &report.shader_waits,
+                                 &report.pipeline_builds, &report.pipeline_waits};
+  static constexpr const char* kWaitNames[] = {"shader builds", "shader waits", "pipeline builds",
+                                               "pipeline waits"};
+  const double tick_ms = 1000.0 / double(xe::Clock::QueryHostTickFrequency());
+  std::string stalls;
+  for (size_t i = 0; i < std::size(waits); ++i) {
+    const uint64_t count = waits[i]->count.load(std::memory_order_relaxed);
+    const uint64_t ticks = waits[i]->ticks.load(std::memory_order_relaxed);
+    const uint64_t longest = waits[i]->longest_ticks.exchange(0, std::memory_order_relaxed);
+    stalls += fmt::format(" {} {} in {:.0f} ms (longest {:.0f}),", count - last_wait_counts[i],
+                          kWaitNames[i], double(ticks - last_wait_ticks[i]) * tick_ms,
+                          double(longest) * tick_ms);
+    last_wait_counts[i] = count;
+    last_wait_ticks[i] = ticks;
+  }
+  const uint64_t skipped = report.skipped_draws.load(std::memory_order_relaxed);
+  REXGPU_INFO("Metal: draws stopped for{} skipped draws {}", stalls, skipped - last_skipped);
+  last_skipped = skipped;
+  std::string parts;
+  for (size_t i = 0; i < Report::kPartCount; ++i) {
+    parts += fmt::format(" {} {},", Report::kPartNames[i],
+                         report.without[i].load(std::memory_order_relaxed));
+  }
+  REXGPU_INFO("Metal: {} pipelines of {} shader pairs, {} without pixel shader, {} specialized now; "
+              "left without:{}",
+              report.pipelines.load(std::memory_order_relaxed),
+              report.shader_pairs.load(std::memory_order_relaxed),
+              report.depth_only.load(std::memory_order_relaxed),
+              report.specialized.load(std::memory_order_relaxed), parts);
   last_loads = loads;
   last_copies = copies;
   last_passes = passes;
@@ -64,6 +101,9 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
 
 """ + place)
 text = text.replace("#include <atomic>\n", "#include <atomic>\n#include <bit>\n", 1)
+own = '#include "xenia/gpu/metal/metal_compile_activity.h"\n'
+assert text.count(own) == 1
+text = text.replace(own, own + '#include "xenia/gpu/metal/metal_pipeline_report.h"\n')
 # The picture settings of the app.
 def swap(old, new):
     global text
