@@ -1,0 +1,108 @@
+name: Metal driver
+
+on:
+  push:
+    paths: ["metal/**", ".github/workflows/metal.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  driver:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      REXGLUE_TAG: v0.16.0
+      XENIOS_COMMIT: da4deaf8a
+      DRIVER_REPO: https://github.com/ibuhs/AmazingSpidermaniOS
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get XeniOS
+        run: |
+          xcodebuild -version
+          command -v ninja || brew install ninja
+          git clone --quiet --filter=blob:none https://github.com/xenios-jp/XeniOS.git xenios
+          cd xenios
+          git checkout --quiet "$XENIOS_COMMIT"
+          git submodule update --init --depth=1 -j8 $(grep -oE 'path = .+' .gitmodules | sed 's/path = //' \
+            | grep -Ev '^(third_party/DirectXShaderCompiler|third_party/mesa)$')
+          git submodule update --init --recursive --depth=1 -j8 third_party/wxWidgets
+          python3 xenia-build.py slang
+          python3 xenia-build.py fetchdata
+
+      - name: Metal toolchain
+        run: |
+          for i in 1 2 3 4 5; do
+            sudo xcodebuild -downloadComponent MetalToolchain && xcrun -sdk iphoneos metal --version && exit 0
+            sleep $((i * 30))
+          done
+          exit 1
+
+      - name: Build the host shader tool
+        run: |
+          set -o pipefail
+          cd xenios
+          { cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+            cmake --build build-host --target xenia-shader-cc; } 2>&1 | tee ../host.log
+          tool=$(find "$PWD/build-host" -type f -name xenia-shader-cc -perm -u+x | head -1)
+          test -n "$tool"
+          echo "XENIA_SHADER_CC=$tool" >> "$GITHUB_ENV"
+
+      - name: Build the XeniOS libraries
+        run: |
+          set -o pipefail
+          cd xenios
+          { cmake -S . -B build-ios -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DXENIA_ENABLE_LTO=OFF -DXENIA_ENABLE_GPU_TRACE=OFF \
+              -DXENIA_BUILD_IOS_TRACE_APP=OFF \
+              -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
+              -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC" && \
+            cmake --build build-ios --target xenia-ios-version && \
+            cmake --build build-ios --target xenia-gpu-metal xenia-gpu xenia-ui-metal xenia-ui -- -k 0; } 2>&1 | tee ../xenios.log
+
+      - name: Build the runtime libraries the driver links
+        run: |
+          set -o pipefail
+          git clone --quiet --depth 1 --branch "$REXGLUE_TAG" --recurse-submodules --shallow-submodules \
+            https://github.com/rexglue/rexglue-sdk.git src
+          git -C src apply "$PWD/patches/rexglue-0.16.0-ios.patch"
+          gh release download v1.4.2 --repo KhronosGroup/MoltenVK --pattern MoltenVK-ios.tar
+          tar -xf MoltenVK-ios.tar
+          { cmake -S app -B build -G Ninja -DREXSDK_DIR="$PWD/src" \
+              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+              -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
+              -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+              -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$(xcrun --sdk iphoneos --show-sdk-path)/usr/lib/libiconv.tbd" \
+              -DREXGLUE_IOS_MOLTENVK_LIBRARY="$(find "$PWD/MoltenVK" -path '*static*ios-arm64/libMoltenVK.a' | head -1)" && \
+            cmake --build build --target rexbase rexgpu; } 2>&1 | tee runtime.log
+          mkdir -p rexlibs
+          for l in rexbase rexgpu; do cp "$(find build src -name "lib$l.dylib" | head -1)" rexlibs/; done
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Build the driver
+        run: |
+          set -o pipefail
+          git clone --quiet "$DRIVER_REPO" driver-repo
+          D=$PWD/driver-repo/metal-driver
+          # XeniOS has this one already.
+          rm "$D/patches/presenter-lost-signal.patch"
+          python3 metal/port_0160.py "$D/metal_driver.mm"
+          bash metal/build.sh "$PWD/xenios" "$PWD/xenios/build-ios" "$D" "$PWD/src" "$PWD/rexlibs" \
+            "$PWD/librexgpu-xenos-metal.dylib" 2>&1 | tee driver.log
+
+      - name: Errors
+        if: failure()
+        run: grep -nE 'error:|Error at|FAILED:|FAIL |failed|Undefined symbols|no lib' -A6 *.log | cut -c1-400 | head -300 || true
+
+      # A draft, seen only by the owner: the driver source above states no licence of its own.
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete metal-driver --yes || true
+          gh release create metal-driver librexgpu-xenos-metal.dylib --draft --title "Metal driver" --notes "Private build."
