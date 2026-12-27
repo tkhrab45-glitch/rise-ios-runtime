@@ -752,6 +752,54 @@ index 485331544..14634b407 100644
      OnGuestWaitEnd();
    }
  
+diff --git a/src/xenia/gpu/shared_memory.cc b/src/xenia/gpu/shared_memory.cc
+index 95beffdf9..e5d4d265e 100644
+--- a/src/xenia/gpu/shared_memory.cc
++++ b/src/xenia/gpu/shared_memory.cc
+@@ -442,6 +442,27 @@ uint64_t SharedMemory::HashGuestRange(uint32_t start, uint32_t length) const {
+   return XXH3_64bits(memory_.TranslatePhysical<const uint8_t*>(start), length);
+ }
+ 
++uint64_t SharedMemory::HashGuestRanges(
++    uint32_t start, uint32_t length,
++    const std::vector<std::pair<uint32_t, uint32_t>>& parts) const {
++  if (buffer_is_guest_memory_) {
++    OnGuestMemoryRead(start, length);
++  }
++  if (!length || start >= kBufferSize) {
++    return 0;
++  }
++  length = std::min(length, kBufferSize - start);
++  const uint8_t* data = memory_.TranslatePhysical<const uint8_t*>(start);
++  uint64_t hash = 0;
++  for (const auto& [offset, size] : parts) {
++    if (offset < length) {
++      hash = XXH3_64bits_withSeed(data + offset,
++                                  std::min(size, length - offset), hash);
++    }
++  }
++  return hash;
++}
++
+ bool SharedMemory::RequestRangeForGpuRead(uint32_t start, uint32_t length) {
+   if (buffer_is_guest_memory_ && !IsTraceOpen()) {
+     OnGuestMemoryRead(start, length);
+diff --git a/src/xenia/gpu/shared_memory.h b/src/xenia/gpu/shared_memory.h
+index 860bf3c29..8c186ba16 100644
+--- a/src/xenia/gpu/shared_memory.h
++++ b/src/xenia/gpu/shared_memory.h
+@@ -93,6 +93,11 @@ class SharedMemory {
+   bool RequestRangeForGpuRead(uint32_t start, uint32_t length);
+   // XXH3 of the guest memory behind a range, as the CPU sees it now.
+   uint64_t HashGuestRange(uint32_t start, uint32_t length) const;
++  // Of parts of a range only: offsets from its start, and lengths. Parts
++  // outside the range don't count.
++  uint64_t HashGuestRanges(
++      uint32_t start, uint32_t length,
++      const std::vector<std::pair<uint32_t, uint32_t>>& parts) const;
+   // Returns whether every page in the range is currently valid in the host GPU
+   // memory copy, and with cpu_data_only, also that none of them holds data
+   // written by the GPU. Hold the global critical region if relying on this for
 diff --git a/src/xenia/gpu/spirv_shader_translator.cc b/src/xenia/gpu/spirv_shader_translator.cc
 index a8e26f613..b9bfe4068 100644
 --- a/src/xenia/gpu/spirv_shader_translator.cc
@@ -800,8 +848,166 @@ index a8e26f613..b9bfe4068 100644
    return builder_->createBinOp(
        spv::OpINotEqual, type_bool_,
        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, bool_constant_scalar,
+diff --git a/src/xenia/gpu/texture_cache.cc b/src/xenia/gpu/texture_cache.cc
+index 07a78bc6c..dc101372c 100644
+--- a/src/xenia/gpu/texture_cache.cc
++++ b/src/xenia/gpu/texture_cache.cc
+@@ -1046,11 +1046,28 @@ void TextureCache::SkipUnchangedGuestData(Texture& texture, bool& load_base,
+     if (!cpu_data) {
+       continue;
+     }
+-    const uint64_t hash = shared_memory().HashGuestRange(address, length);
++    const auto get_hash = [&] {
++      return loaded.used.empty() ? shared_memory().HashGuestRange(address,
++                                                                  length)
++                                 : shared_memory().HashGuestRanges(
++                                       address, length, loaded.used);
++    };
++    uint64_t hash = get_hash();
++    texture_check_report.checked.fetch_add(1, std::memory_order_relaxed);
+     if (hash_valid && loaded.hash == hash) {
+       load = false;
++      if (!loaded.used.empty()) {
++        texture_check_report.same_used.fetch_add(1, std::memory_order_relaxed);
++      }
++      texture_check_report.same.fetch_add(1, std::memory_order_relaxed);
+       continue;
+     }
++    if (hash_valid && ++loaded.changed_count == 2) {
++      loaded.used = GetUsedGuestData(texture, part != 0);
++      if (!loaded.used.empty()) {
++        hash = get_hash();
++      }
++    }
+     // The part has no watch while it is outdated, so nothing else accesses
+     // this until MakeUpToDateAndWatch.
+     loaded.hash = hash;
+@@ -1058,6 +1075,71 @@ void TextureCache::SkipUnchangedGuestData(Texture& texture, bool& load_base,
+   }
+ }
+ 
++std::vector<std::pair<uint32_t, uint32_t>> TextureCache::GetUsedGuestData(
++    const Texture& texture, bool mips) {
++  std::vector<std::pair<uint32_t, uint32_t>> used;
++  const TextureKey& key = texture.key();
++  const texture_util::TextureGuestLayout& layout = texture.guest_layout();
++  const FormatInfo* const format_info = FormatInfo::Get(key.format);
++  const uint32_t bytes_per_block = format_info->bytes_per_block();
++  constexpr uint32_t kMaxLength = UINT32_C(1) << 20;
++  const uint32_t length =
++      mips ? texture.GetGuestMipsSize() : texture.GetGuestBaseSize();
++  if (!key.tiled || key.dimension != xenos::DataDimension::k2DOrStacked ||
++      key.GetDepthOrArraySize() != 1 || texture.force_load_3d_tiling() ||
++      key.scaled_resolve || !xe::is_pow2(bytes_per_block) ||
++      length > kMaxLength || (mips && !key.mip_max_level)) {
++    return used;
++  }
++  const uint32_t bytes_per_block_log2 = xe::log2_floor(bytes_per_block);
++  const uint32_t width = key.GetWidth(), height = key.GetHeight();
++  std::vector<uint32_t> blocks;
++  const uint32_t level_last = mips ? key.mip_max_level : 0;
++  for (uint32_t level = mips ? 1 : 0; level <= level_last; ++level) {
++    // Levels from the packed one on share its storage.
++    const uint32_t stored = std::min(level, layout.packed_level);
++    const texture_util::TextureGuestLayout::Level& guest =
++        mips ? layout.mips[stored] : layout.base;
++    if (!guest.level_data_extent_bytes) {
++      continue;
++    }
++    const uint32_t offset = mips ? layout.mip_offsets_bytes[stored] : 0;
++    const uint32_t pitch = guest.row_pitch_bytes / bytes_per_block;
++    uint32_t x_blocks = 0, y_blocks = 0, z = 0;
++    if (level >= layout.packed_level) {
++      texture_util::GetPackedMipOffset(width, height, 1, key.format, level,
++                                       x_blocks, y_blocks, z);
++    }
++    const uint32_t level_x =
++        (std::max(width >> level, uint32_t(1)) + format_info->block_width - 1) /
++        format_info->block_width;
++    const uint32_t level_y = (std::max(height >> level, uint32_t(1)) +
++                              format_info->block_height - 1) /
++                             format_info->block_height;
++    for (uint32_t y = 0; y < level_y; ++y) {
++      for (uint32_t x = 0; x < level_x; ++x) {
++        blocks.push_back(offset + uint32_t(texture_util::GetTiledOffset2D(
++                                      int32_t(x_blocks + x),
++                                      int32_t(y_blocks + y), pitch,
++                                      bytes_per_block_log2)));
++      }
++    }
++  }
++  std::sort(blocks.begin(), blocks.end());
++  for (uint32_t block : blocks) {
++    if (block + bytes_per_block > xe::align(length, UINT32_C(16))) {
++      // Not where the layout says the data ends.
++      return {};
++    }
++    if (!used.empty() && used.back().first + used.back().second >= block) {
++      used.back().second = block + bytes_per_block - used.back().first;
++    } else {
++      used.emplace_back(block, bytes_per_block);
++    }
++  }
++  return used;
++}
++
+ void TextureCache::LoadFailedForUnchangedSkip(Texture& texture, bool load_base,
+                                               bool load_mips) {
+   auto global_lock = global_critical_region_.Acquire();
+diff --git a/src/xenia/gpu/texture_cache.h b/src/xenia/gpu/texture_cache.h
+index 2f6c5db17..0f3fe6294 100644
+--- a/src/xenia/gpu/texture_cache.h
++++ b/src/xenia/gpu/texture_cache.h
+@@ -18,6 +18,8 @@
+ #include <memory>
+ #include <type_traits>
+ #include <unordered_map>
++#include <utility>
++#include <vector>
+ 
+ #include "xenia/base/assert.h"
+ #include "xenia/base/hash.h"
+@@ -31,6 +33,15 @@
+ namespace xe {
+ namespace gpu {
+ 
++// Texture parts checked after a guest write, those of them that hadn't
++// changed, and those where only bytes that no level uses had.
++struct TextureCheckReport {
++  std::atomic<uint64_t> checked{0};
++  std::atomic<uint64_t> same{0};
++  std::atomic<uint64_t> same_used{0};
++};
++inline TextureCheckReport texture_check_report;
++
+ // Manages host copies of guest textures, performing untiling, format and endian
+ // conversion of textures stored in the shared memory, and also handling
+ // invalidation.
+@@ -298,6 +309,12 @@ class TextureCache {
+       // memory, 0 if they were copied before. An invalidation before it
+       // completes means that the load may have read other bytes.
+       uint64_t read_submission = 0;
++      // The bytes that make it into the host texture, as offsets from the
++      // address of the part and lengths, once a load has found the part
++      // changed twice; empty if unknown or all of them. Titles keep data of
++      // their own in what the levels of a texture leave unused.
++      std::vector<std::pair<uint32_t, uint32_t>> used;
++      uint32_t changed_count = 0;
+     };
+     LoadedGuestData loaded_guest_data[2];
+ 
+@@ -802,6 +819,9 @@ class TextureCache {
+                               bool& load_mips);
+   void LoadFailedForUnchangedSkip(Texture& texture, bool load_base,
+                                   bool load_mips);
++  // The bytes of a texture part that its host texture is made of, or empty.
++  static std::vector<std::pair<uint32_t, uint32_t>> GetUsedGuestData(
++      const Texture& texture, bool mips);
+   // Whether the implementation sets Texture::LoadedGuestData::read_submission
+   // of the parts it loads and overrides GetCompletedSubmission.
+   bool TracksLoadCompletion() const { return tracks_load_completion_; }
 diff --git a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
-index efd2edddb..f80ac1c2c 100644
+index efd2edddb..0e775a65b 100644
 --- a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
 +++ b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
 @@ -19,19 +19,16 @@
@@ -918,7 +1124,7 @@ index efd2edddb..f80ac1c2c 100644
  
  void MetalPassMetrics::BeginPass(MTL::RenderPassDescriptor* descriptor) {
    // What happened since the previous pass began is that pass's.
-@@ -404,6 +345,25 @@ void MetalPassMetrics::Draw(uint32_t host_vertices) {
+@@ -404,6 +345,31 @@ void MetalPassMetrics::Draw(uint32_t host_vertices) {
    }
  }
  
@@ -937,14 +1143,38 @@ index efd2edddb..f80ac1c2c 100644
 +
 +void MetalPassMetrics::Upload(const std::string& what) {
 +  if (frames_.size() == 1) {
-+    uploads_.push_back(what);
++    // The upload encoder it goes into, from 0, as in the longest work.
++    uploads_.push_back(fmt::format(
++        "{}: {}", std::count_if(works_.begin(), works_.end(),
++                                [](const Work& work) {
++                                  return work.kind == MetalWork::kUpload;
++                                }),
++        what));
 +  }
 +}
 +
  void MetalPassMetrics::EndPass(MTL::RenderPassDescriptor* descriptor,
                                 uint32_t stored_targets) {
    if (!FrameHasPass()) {
-@@ -620,114 +580,99 @@ uint32_t MetalPassMetrics::Write() {
+@@ -525,6 +491,7 @@ uint32_t MetalPassMetrics::Write() {
+     std::array<std::pair<double, uint32_t>, size_t(MetalWork::kCount)> work{};
+   };
+   std::vector<FrameTimes> frame_times;
++  std::vector<std::pair<double, size_t>> longest_work;  // of the first frame
+   for (size_t f = 0; f < frames_.size(); ++f) {
+     const Frame& frame = frames_[f];
+     std::vector<std::pair<uint64_t, uint64_t>> busy;
+@@ -610,6 +577,9 @@ uint32_t MetalPassMetrics::Write() {
+         passes_[s.item].ms = ms;
+       } else {
+         auto& work = out.work[size_t(works_[s.item - passes_.size()].kind)];
++        if (!f) {
++          longest_work.emplace_back(ms, s.item - passes_.size());
++        }
+         work.first += ms;
+         ++work.second;
+       }
+@@ -620,114 +590,113 @@ uint32_t MetalPassMetrics::Write() {
    if (!frame_count) {
      return 0;
    }
@@ -1043,6 +1273,20 @@ index efd2edddb..f80ac1c2c 100644
 +    }
 +  }
 +  fmt::format_to(it, " rest {:.1f} ms", frame_times[0].gap_ms);
++  pass_metrics_log(fmt::to_string(out));
++  std::sort(longest_work.rbegin(), longest_work.rend());
++  out.clear();
++  fmt::format_to(it, "longest between passes:");
++  for (size_t i = 0; i < std::min(longest_work.size(), size_t(16)); ++i) {
++    const auto [ms, item] = longest_work[i];
++    const MetalWork kind = works_[item].kind;
++    fmt::format_to(it, " {} {} {:.2f} ms,", kMetalWorkNames[size_t(kind)],
++                   std::count_if(works_.begin(), works_.begin() + item,
++                                 [&](const Work& work) {
++                                   return work.kind == kind;
++                                 }),
++                   ms);
++  }
 +  pass_metrics_log(fmt::to_string(out));
 +  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
 +    return passes_[a].ms > passes_[b].ms;

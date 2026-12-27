@@ -81,6 +81,18 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
   }
   const uint64_t skipped = report.skipped_draws.load(std::memory_order_relaxed);
   REXGPU_INFO("Metal: draws stopped for{} skipped draws {}", stalls, skipped - last_skipped);
+  auto& textures = xe::gpu::texture_check_report;
+  static uint64_t last_textures[3];
+  const uint64_t now_textures[3] = {textures.checked.load(std::memory_order_relaxed),
+                                    textures.same.load(std::memory_order_relaxed),
+                                    textures.same_used.load(std::memory_order_relaxed)};
+  double texture_checks[3];
+  for (size_t i = 0; i < 3; ++i) {
+    texture_checks[i] = double(now_textures[i] - last_textures[i]) / frames;
+    last_textures[i] = now_textures[i];
+  }
+  REXGPU_INFO("Metal: per frame, {:.1f} textures checked after a write, {:.1f} of them the same, "
+              "{:.1f} in what they use", texture_checks[0], texture_checks[1], texture_checks[2]);
   last_skipped = skipped;
   // Why the command processor thread had nothing to do.
   static uint64_t last_guest_ticks[2][2];
@@ -129,6 +141,7 @@ own = '#include "xenia/gpu/metal/metal_compile_activity.h"\n'
 assert text.count(own) == 1
 text = text.replace(own, own + '#include "xenia/gpu/metal/metal_pipeline_report.h"\n'
                                '#include "xenia/gpu/metal/metal_command_processor.h"\n'
+                               '#include "xenia/gpu/texture_cache.h"\n'
                                '#include "xenia/ui/ios/gpu_lab/metal_pass_metrics.h"\n')
 # Every 20 seconds, the passes of a frame that take the GPU the longest.
 start = '      xe::InitializeLogging("rexgpu-xenos-metal");\n'
