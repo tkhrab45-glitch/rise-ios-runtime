@@ -127,7 +127,18 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
 text = text.replace("#include <atomic>\n", "#include <atomic>\n#include <bit>\n", 1)
 own = '#include "xenia/gpu/metal/metal_compile_activity.h"\n'
 assert text.count(own) == 1
-text = text.replace(own, own + '#include "xenia/gpu/metal/metal_pipeline_report.h"\n')
+text = text.replace(own, own + '#include "xenia/gpu/metal/metal_pipeline_report.h"\n'
+                               '#include "xenia/gpu/metal/metal_command_processor.h"\n'
+                               '#include "xenia/ui/ios/gpu_lab/metal_pass_metrics.h"\n')
+# Every 20 seconds, the passes of a frame that take the GPU the longest.
+start = '      xe::InitializeLogging("rexgpu-xenos-metal");\n'
+assert text.count(start) == 1
+text = text.replace(start, start + """      xe::gpu::metal::pass_metrics_log = [](const std::string& line) {
+        REXGPU_INFO("Metal: timed frame: {}", line);
+      };
+      xe::gpu::metal::MetalCommandProcessor::SetSwapObserverFactory(
+          &xe::gpu::metal::MetalPassMetrics::Make);
+""")
 # The picture settings of the app.
 def swap(old, new):
     global text

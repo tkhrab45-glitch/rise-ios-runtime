@@ -183,7 +183,7 @@ index 115804cde..7993dd73e 100644
    // any after them whose submission has completed or that were held for too
    // long, awaiting those.
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
-index 491d8a014..b6495b1d9 100644
+index 491d8a014..780df9f61 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
 +++ b/src/xenia/gpu/metal/metal_pipeline_cache.cc
 @@ -7,6 +7,7 @@
@@ -269,7 +269,20 @@ index 491d8a014..b6495b1d9 100644
  
    request.pipeline_key = request.description.GetHash();
  
-@@ -1167,7 +1193,8 @@ void MetalPipelineCache::UpdateThreadLimitLocked() {
+@@ -1053,8 +1079,11 @@ void MetalPipelineCache::InitializeShaderStorage(
+   // kept across builds that leave those alone. Rebuilding them is our own
+   // translation work only; the archive below keeps the GPU binaries.
+   const NS::String* device_name = command_processor_.device_->name();
++  // The file header has the options of the config file, not those of the
++  // command line, which is where this one comes from.
+   const std::string device = fmt::format(
+-      "spirv2air device={}", device_name ? device_name->utf8String() : "");
++      "spirv2air device={}{}", device_name ? device_name->utf8String() : "",
++      cvars::precise_interpolation ? "" : " hardware interpolation");
+   shader_library_cache_.Open(title_local_root / "shader_libraries.bin", device);
+ #if XE_PLATFORM_IOS && !XE_PLATFORM_MACCATALYST
+   // The archive outlives builds and settings: Metal finds a pipeline in it
+@@ -1167,7 +1196,8 @@ void MetalPipelineCache::UpdateThreadLimitLocked() {
    // Whatever is waiting for the compile threads leaves the CPU to them.
    const size_t limit = (boost_held_ || awaiting_storage_) && boost_allowed_
                             ? cores
@@ -279,7 +292,7 @@ index 491d8a014..b6495b1d9 100644
    creation_queue_.SetActiveThreadLimit(limit);
    XELOGI("Metal: {} shader/pipeline compile thread(s)", limit);
  }
-@@ -1206,8 +1233,10 @@ void MetalPipelineCache::AwaitStorageCompiles() {
+@@ -1206,8 +1236,10 @@ void MetalPipelineCache::AwaitStorageCompiles() {
  }
  
  void MetalPipelineCache::AwaitPendingPipeline() {
@@ -290,7 +303,7 @@ index 491d8a014..b6495b1d9 100644
  }
  
  SpirvShader* MetalPipelineCache::LoadShader(xenos::ShaderType shader_type,
-@@ -1486,6 +1515,7 @@ void MetalPipelineCache::PopulatePipelineCompileRequest(
+@@ -1486,6 +1518,7 @@ void MetalPipelineCache::PopulatePipelineCompileRequest(
    description.fragment_fetch_states_specialized =
        UsesFetchStateConstants(pixel_translation);
    description.finite_multiply_enabled = true;
@@ -298,7 +311,7 @@ index 491d8a014..b6495b1d9 100644
    for (bool is_pixel : {false, true}) {
      if (!description.FetchStatesSpecialized(is_pixel)) {
        continue;
-@@ -1646,6 +1676,40 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
+@@ -1646,6 +1679,46 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreatePipelineState(
      return built;
    }
  
@@ -313,6 +326,11 @@ index 491d8a014..b6495b1d9 100644
 +    general_request.pipeline_key = general_request.description.GetHash();
 +    if (general_request.pipeline_key != exact_key) {
 +      VariantUse& use = variant_uses_[exact_key];
++      // Built by an earlier draw.
++      if (use.general && (use.frames >= kVariantFrames ||
++                          use.last_frame == cp.frame_current_)) {
++        return use.general;
++      }
 +      if (use.frames < kVariantFrames && use.last_frame != cp.frame_current_) {
 +        use.last_frame = cp.frame_current_;
 +        if (++use.frames == kVariantFrames) {
@@ -330,6 +348,7 @@ index 491d8a014..b6495b1d9 100644
 +      }
 +      if (MTL::RenderPipelineState* general =
 +              FindBuiltPipelineState(general_request.pipeline_key)) {
++        use.general = general;
 +        return general;
 +      }
 +    }
@@ -339,7 +358,7 @@ index 491d8a014..b6495b1d9 100644
    if (request.description.finite_multiply_state[0][1] & ~UINT32_C(1)) {
      // A pipeline for what the draws of the vertex shader have proven. It's
      // never waited for: built behind the draws, and until it's there the draw
-@@ -1690,10 +1754,83 @@ bool MetalPipelineCache::BuildPipelineForPass(
+@@ -1690,10 +1763,83 @@ bool MetalPipelineCache::BuildPipelineForPass(
        regs, MetalRenderTargetCache::PassFormats(textures), request);
    // The one for what the draws have proven is never waited for.
    request.description.finite_multiply_state[0][1] &= 1;
@@ -423,7 +442,7 @@ index 491d8a014..b6495b1d9 100644
  MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
      const PipelineCompileRequest& request, PipelineUse use,
      PipelineCompileStatus* compile_status_out) {
-@@ -1701,7 +1838,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1701,7 +1847,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
    const bool draw = use == PipelineUse::kDraw;
    const bool allow_async =
        use == PipelineUse::kStorage ||
@@ -432,7 +451,7 @@ index 491d8a014..b6495b1d9 100644
    const CompilePriority priority =
        request.translations[1]
            ? (draw ? kPriorityDraw : kPriorityStored)
-@@ -1710,6 +1847,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1710,6 +1856,7 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
    std::unique_lock<std::mutex> lock(async_compile_mutex_);
    PipelineEntry& entry = pipelines_[key];
    if (entry.status == PipelineCompileStatus::kNotQueued) {
@@ -440,7 +459,7 @@ index 491d8a014..b6495b1d9 100644
      if (use != PipelineUse::kStorage && storage_writer_.is_active() &&
          // This synthetic fragment has no guest microcode to reconstruct at
          // cache warm-up. Keep its PSO in memory and rebuild it on demand.
-@@ -1738,8 +1876,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1738,8 +1885,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
        creation_queue_.PushUnordered(request, priority);
      } else {
        lock.unlock();
@@ -451,7 +470,7 @@ index 491d8a014..b6495b1d9 100644
        lock.lock();
        entry.status = pipeline ? PipelineCompileStatus::kReady
                                : PipelineCompileStatus::kFailed;
-@@ -1749,8 +1889,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
+@@ -1749,8 +1898,10 @@ MTL::RenderPipelineState* MetalPipelineCache::AcquirePipelineState(
      if (!allow_async) {
        // Most likely queued by the storage load, behind the rest of the rebuild.
        lock.unlock();
@@ -463,7 +482,7 @@ index 491d8a014..b6495b1d9 100644
      } else if (entry.priority < priority) {
        entry.priority = priority;
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.h b/src/xenia/gpu/metal/metal_pipeline_cache.h
-index 41cd96581..cb0079fae 100644
+index 41cd96581..4d32d634d 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.h
 +++ b/src/xenia/gpu/metal/metal_pipeline_cache.h
 @@ -19,6 +19,7 @@
@@ -497,7 +516,7 @@ index 41cd96581..cb0079fae 100644
  
      // Increment when the layout or its meaning changes.
      static constexpr uint32_t kVersion = 0x20261110;
-@@ -414,6 +422,21 @@ class MetalPipelineCache : private GuestSpirvShaderCache::Host {
+@@ -414,6 +422,23 @@ class MetalPipelineCache : private GuestSpirvShaderCache::Host {
    };
    std::unordered_map<uint64_t, PipelineEntry> pipelines_;
  
@@ -512,6 +531,8 @@ index 41cd96581..cb0079fae 100644
 +  struct VariantUse {
 +    uint64_t last_frame = UINT64_MAX;
 +    uint32_t frames = 0;
++    // The pipeline for any constants and textures, once built.
++    MTL::RenderPipelineState* general = nullptr;
 +  };
 +  static constexpr uint32_t kVariantFrames = 300;
 +  std::unordered_map<uint64_t, VariantUse> variant_uses_;
@@ -693,3 +714,296 @@ index a8e26f613..b9bfe4068 100644
    return builder_->createBinOp(
        spv::OpINotEqual, type_bool_,
        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, bool_constant_scalar,
+diff --git a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
+index efd2edddb..7cd883ca6 100644
+--- a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
++++ b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
+@@ -19,19 +19,15 @@
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/filesystem.h"
+ #include "xenia/base/logging.h"
+-#include "xenia/emulator.h"
+ #include "xenia/gpu/gpu_flags.h"
+ #include "xenia/gpu/graphics_system.h"
+ #include "xenia/gpu/metal/metal_command_processor.h"
+-#include "xenia/kernel/kernel_state.h"
+-#include "xenia/patcher/patcher.h"
+ #include "xenia/ui/ios/gpu_lab/metal_pass_formats.h"
+-#include "xenia/ui/ios/shared/ios_session_cpu.h"
+ #include "xenia/ui/metal/metal_presenter.h"
+ 
+ // Transient: the app that offers them sets them per launch, and a config file
+ // never keeps them on.
+-DEFINE_CVar(metal_pass_metrics_interval, 0,
++DEFINE_CVar(metal_pass_metrics_interval, 20,
+             "Seconds between frames whose draw passes are timed and written to "
+             "metal_pass_metrics_file: render target shapes, load and store "
+             "actions, draw counts and GPU time, never frame content. 0 times "
+@@ -118,8 +114,7 @@ MetalPassMetrics::Events MetalPassMetrics::CountEvents(const PassStats& s) {
+ 
+ std::unique_ptr<MetalPassObserver> MetalPassMetrics::Make(
+     MetalCommandProcessor& command_processor, uint32_t title_id) {
+-  if (cvars::metal_pass_metrics_interval <= 0 ||
+-      cvars::metal_pass_metrics_file.empty()) {
++  if (cvars::metal_pass_metrics_interval <= 0) {
+     return nullptr;
+   }
+   return std::make_unique<MetalPassMetrics>(
+@@ -135,7 +130,7 @@ MetalPassMetrics::MetalPassMetrics(MetalCommandProcessor& command_processor,
+     : command_processor_(command_processor),
+       device_(device),
+       title_id_(title_id),
+-      cpu_backend_(xe::ui::CurrentSessionCPUName()),
++      cpu_backend_(""),
+       file_(std::move(file)),
+       interval_(interval) {
+   // The first frame is timed after one interval, past loading.
+@@ -292,63 +287,7 @@ void MetalPassMetrics::AddEvents() {
+   events_at_start_ = now;
+ }
+ 
+-std::string MetalPassMetrics::Settings() {
+-  fmt::memory_buffer out;
+-  auto it = std::back_inserter(out);
+-  GraphicsSystem* graphics_system = command_processor_.graphics_system();
+-  // The guest's frame buffer: the console's size, or larger with a patch.
+-  fmt::format_to(it, "{{\"guest\":[{},{}]",
+-                 command_processor_.last_swap_width(),
+-                 command_processor_.last_swap_height());
+-  kernel::KernelState* kernel_state =
+-      graphics_system ? graphics_system->kernel_state() : nullptr;
+-  patcher::Patcher* patcher = kernel_state && kernel_state->emulator()
+-                                  ? kernel_state->emulator()->patcher()
+-                                  : nullptr;
+-  if (patcher) {
+-    // Fill Screen: the shape the game draws at, and the picture size.
+-    if (patcher->HasFillPatches() && graphics_system) {
+-      auto [x, y] = graphics_system->GetScaledAspectRatio();
+-      static constexpr const char* kSizes[] = {"high", "medium", "original"};
+-      fmt::format_to(it, ",\"fill\":{:.2f},\"size\":\"{}\"",
+-                     y ? double(x) / y : 0.0,
+-                     kSizes[size_t(patcher->PictureSize())]);
+-    }
+-    fmt::format_to(it, ",\"xedram\":{},\"patches\":[",
+-                   patcher->UsesExtendedEdram() ? 1 : 0);
+-    // Applied patches from the app's own files by name; users' own aren't sent.
+-    std::vector<std::string> names;
+-    auto plain = [](char c) {
+-      return uint8_t(c) >= 0x20 && c != '"' && c != '\\';
+-    };
+-    for (const patcher::PatchApplyState& state : patcher->PatchStates()) {
+-      const std::string& name = state.patch_name;
+-      if (state.status == patcher::PatchStatus::kApplied && state.bundled &&
+-          names.size() < 8 && !name.empty() &&
+-          std::ranges::all_of(name, plain) &&
+-          std::ranges::find(names, name) == names.end()) {
+-        fmt::format_to(it, "{}\"{}\"", names.empty() ? "" : ",", name);
+-        names.push_back(name);
+-      }
+-    }
+-    fmt::format_to(it, "]");
+-  }
+-  // How the picture is shown: MetalFX, its size on the screen, HDR.
+-  if (auto* presenter = graphics_system
+-                            ? static_cast<ui::metal::MetalPresenter*>(
+-                                  graphics_system->presenter())
+-                            : nullptr) {
+-    uint32_t width = 0, height = 0;
+-    presenter->GetDrawnSize(width, height);
+-    fmt::format_to(it, ",\"mfx\":{},\"out\":[{},{}],\"hdr\":{}",
+-                   ui::metal::MetalPresenter::IsMetalFXOn() ? 1 : 0, width,
+-                   height, presenter->IsHdrOn() ? 1 : 0);
+-  }
+-  // The frame rate limit (0 none); whether guest vblanks keep the console's.
+-  fmt::format_to(it, ",\"fpsLimit\":{},\"vblank\":{}}}", cvars::framerate_limit,
+-                 IsGuestDisplayRefreshCapped() ? 1 : 0);
+-  return fmt::to_string(out);
+-}
++std::string MetalPassMetrics::Settings() { return {}; }
+ 
+ void MetalPassMetrics::BeginPass(MTL::RenderPassDescriptor* descriptor) {
+   // What happened since the previous pass began is that pass's.
+@@ -620,114 +559,70 @@ uint32_t MetalPassMetrics::Write() {
+   if (!frame_count) {
+     return 0;
+   }
+-  MetalRenderTargetCache* cache = command_processor_.render_target_cache();
++  // For the log: the first frame's totals, the work between its passes, and
++  // its passes, those that took the longest first.
++  if (!pass_metrics_log) {
++    return uint32_t(frame_count);
++  }
+   fmt::memory_buffer out;
+   auto it = std::back_inserter(out);
+-  // A frame's totals; the gap is GPU time in neither passes nor sampled work.
+-  auto write_frame = [&](size_t f) {
+-    fmt::format_to(it, "\"frameWallMs\":{:.3f},\"frameGpuMs\":{:.3f}",
+-                   frames_[f].wall_ms, frame_times[f].gpu_ms);
+-    if (frame_times[f].gpu_ms < 0.0) {
+-      return;
+-    }
+-    fmt::format_to(it, ",\"other\":[");
+-    bool first = true;
+-    for (size_t k = 0; k < frame_times[f].work.size(); ++k) {
+-      const auto& [ms, n] = frame_times[f].work[k];
+-      if (n) {
+-        fmt::format_to(it, "{}{{\"kind\":\"{}\",\"ms\":{:.4f},\"n\":{}}}",
+-                       first ? "" : ",", kMetalWorkNames[k], ms, n);
+-        first = false;
+-      }
+-    }
+-    fmt::format_to(it, "],\"gapMs\":{:.4f}", frame_times[f].gap_ms);
+-  };
+-  fmt::format_to(it,
+-                 "{{\"schema\":2,\"kind\":\"passes\",\"titleId\":\"{:08X}\","
+-                 "\"cpuBackend\":\"{}\","
+-                 "\"time\":{},\"device\":\"{}\",\"scale\":[{},{}],"
+-                 "\"timing\":{},",
+-                 title_id_, cpu_backend_, int64_t(::time(nullptr)),
+-                 device_model_, cache ? cache->draw_resolution_scale_x() : 1,
+-                 cache ? cache->draw_resolution_scale_y() : 1,
+-                 samples_ ? "true" : "false");
+-  write_frame(0);
+-  fmt::format_to(it, ",\"cfg\":{},\"before\":{{", settings_);
+-  auto write_events = [&](const Events& events) {
+-    bool first = true;
+-    for (size_t i = 0; i < kEventCount; ++i) {
+-      if (!events[i]) {
+-        continue;
+-      }
+-      fmt::format_to(it, "{}\"{}\":{}", first ? "" : ",", kEventKeys[i],
+-                     events[i]);
+-      first = false;
+-    }
+-  };
+-  write_events(frames_[0].events_before_first_pass);
+-  fmt::format_to(it, "}},\"passes\":[");
+   auto [first_pass, end_pass] = frame_passes(0);
++  double pass_ms = 0.0, vertex_ms = 0.0, fragment_ms = 0.0;
++  uint32_t draws = 0;
++  uint64_t vertices = 0;
++  std::vector<size_t> order;
+   for (size_t p = first_pass; p < end_pass; ++p) {
+     const Pass& pass = passes_[p];
+-    // Bytes the pass moves between tile memory and memory: loads and stores
+-    // of every sample of its render area (the whole attachment when it has
+-    // none).
+-    uint64_t pixels = uint64_t(pass.area_width ? pass.area_width : pass.width) *
+-                      (pass.area_height ? pass.area_height : pass.height);
+-    uint64_t load_bytes = 0, store_bytes = 0;
+-    fmt::format_to(it,
+-                   "{}{{\"w\":{},\"h\":{},\"areaH\":{},\"samples\":{},"
+-                   "\"draws\":{},\"vertices\":{},\"ms\":{:.4f},\"vsMs\":{:.4f},"
+-                   "\"fsMs\":{:.4f},\"att\":[",
+-                   p ? "," : "", pass.width, pass.height, pass.area_height,
+-                   pass.samples, pass.draws, pass.vertices, pass.ms, pass.vs_ms,
+-                   pass.fs_ms);
+-    for (size_t a = 0; a < pass.attachments.size(); ++a) {
+-      const Attachment& att = pass.attachments[a];
+-      uint64_t bytes = pixels * PassFormatBytes(att.format);
+-      if (att.load == 'L') {
+-        load_bytes += bytes * pass.samples;
+-      }
+-      if (att.store == 'S') {
+-        store_bytes += bytes * pass.samples;
+-      }
+-      fmt::format_to(it, "{}\"{}:{}{}\"", a ? "," : "",
+-                     PassFormatName(att.format), char(att.load),
+-                     char(att.store));
+-    }
+-    fmt::format_to(it, "],\"loadKB\":{},\"storeKB\":{},\"ev\":{{",
+-                   load_bytes >> 10, store_bytes >> 10);
+-    write_events(pass.events);
+-    fmt::format_to(it, "}}}}");
++    pass_ms += std::max(pass.ms, 0.0);
++    vertex_ms += std::max(pass.vs_ms, 0.0);
++    fragment_ms += std::max(pass.fs_ms, 0.0);
++    draws += pass.draws;
++    vertices += pass.vertices;
++    order.push_back(p);
+   }
+-  fmt::format_to(it, "]");
+-  // The frames after it: their totals.
+-  if (frame_count > 1) {
+-    fmt::format_to(it, ",\"more\":[");
+-    for (size_t f = 1; f < frame_count; ++f) {
+-      fmt::format_to(it, "{}{{", f > 1 ? "," : "");
+-      write_frame(f);
+-      fmt::format_to(it, "}}");
++  fmt::format_to(it,
++                 "GPU {:.1f} ms of {:.1f}; {} passes {:.1f} ms (vertex {:.1f}, "
++                 "fragment {:.1f}), {} draws, {} k vertices;",
++                 frame_times[0].gpu_ms, frames_[0].wall_ms, order.size(),
++                 pass_ms, vertex_ms, fragment_ms, draws, vertices / 1000);
++  for (size_t k = 0; k < frame_times[0].work.size(); ++k) {
++    const auto& [ms, n] = frame_times[0].work[k];
++    if (n) {
++      fmt::format_to(it, " {} {:.1f} ms in {},", kMetalWorkNames[k], ms, n);
+     }
+-    fmt::format_to(it, "]");
+   }
+-  fmt::format_to(it, "}}\n");
+-
+-  std::error_code error;
+-  std::filesystem::create_directories(file_.parent_path(), error);
+-  FILE* f = filesystem::OpenFile(file_, "ab");
+-  if (!f) {
+-    XELOGW("Pass metrics: can't write {}",
+-           xe::strip_pii(xe::path_to_utf8(file_)));
+-    return 0;
++  fmt::format_to(it, " rest {:.1f} ms", frame_times[0].gap_ms);
++  pass_metrics_log(fmt::to_string(out));
++  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++    return passes_[a].ms > passes_[b].ms;
++  });
++  constexpr size_t kPassesPerLine = 6, kPassesLogged = 36;
++  for (size_t i = 0; i < std::min(order.size(), kPassesLogged);) {
++    out.clear();
++    for (size_t n = 0; n < kPassesPerLine && i < order.size(); ++n, ++i) {
++      const Pass& pass = passes_[order[i]];
++      fmt::format_to(it, "{}#{} {:.2f} ms (v {:.2f} f {:.2f}) {}x{}",
++                     n ? "; " : "", order[i] - first_pass, pass.ms, pass.vs_ms,
++                     pass.fs_ms, pass.width, pass.height);
++      if (pass.area_height && pass.area_height != pass.height) {
++        fmt::format_to(it, "/{}", pass.area_height);
++      }
++      if (pass.samples > 1) {
++        fmt::format_to(it, " {}x", pass.samples);
++      }
++      for (const Attachment& att : pass.attachments) {
++        fmt::format_to(it, " {}:{}{}", PassFormatName(att.format),
++                       char(att.load), char(att.store));
++      }
++      fmt::format_to(it, " d{} v{}k", pass.draws, pass.vertices / 1000);
++      for (size_t e = 0; e < kEventCount; ++e) {
++        if (pass.events[e]) {
++          fmt::format_to(it, " {}={}", kEventKeys[e], pass.events[e]);
++        }
++      }
++    }
++    pass_metrics_log(fmt::to_string(out));
+   }
+-  fwrite(out.data(), 1, out.size(), f);
+-  fclose(f);
+-  XELOGI(
+-      "Pass metrics: timed {} frames, the first {} passes, {:.2f} ms GPU, "
+-      "{:.2f} ms CPU against a usual {:.2f} ms",
+-      frame_count, end_pass - first_pass, frame_times[0].gpu_ms,
+-      frames_[0].wall_ms, typical_frame_ms_);
+   return uint32_t(frame_count);
+ }
+ 
+diff --git a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h
+index c1eb540e3..bc0c271c9 100644
+--- a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h
++++ b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h
+@@ -33,6 +33,9 @@ namespace metal {
+ 
+ class MetalCommandProcessor;
+ 
++// Where the timed frames go, a line at a time.
++inline void (*pass_metrics_log)(const std::string& line) = nullptr;
++
+ // Times up to three frames in a row every interval and appends to a JSON Lines
+ // file: per pass the render target shape, load and store actions, draws,
+ // vertices, the resolves and transfers around it and its GPU time; the work

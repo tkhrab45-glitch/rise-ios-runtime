@@ -5,6 +5,7 @@
 // The player's choices, kept between runs.
 struct PlayerSettings {
   bool vulkan;              // draw with Vulkan although the app has the Metal driver
+  bool precise_pixels;  // work out what pixels get from the corners of triangles in the shader
   bool background_shaders;  // compile new shaders while the game goes on
   int sync;                 // 0 no wait within a frame, 1 wait at every poll, 2 wait once a frame
   bool fill;                // stretch the picture over the whole screen

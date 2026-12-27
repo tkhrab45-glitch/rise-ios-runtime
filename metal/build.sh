@@ -18,6 +18,9 @@ eval xcrun clang -x c $(echo "$FLAGS" | sed 's/-std=gnu++20//') "-I$XS/third_par
 for f in surface_ios metal_presenter_surface_ios; do
   eval $OBJCXX "-I$D/shim" $FLAGS -c "$XS/src/xenia/ui/ios/game/$f.mm" -o "$OBJ/$f.o"
 done
+for f in metal_pass_metrics metal_pass_formats; do
+  eval $OBJCXX "-I$D/shim" $FLAGS -c "$XS/src/xenia/ui/ios/gpu_lab/$f.cc" -o "$OBJ/$f.o"
+done
 failed=0
 eval $OBJCXX "-I$D/shim" $FLAGS $REXFLAGS -c "$D/metal_driver.mm" -o "$OBJ/metal_driver.o" || failed=1
 # This file must see the ImGui of the runtime, whose draw data it reads.

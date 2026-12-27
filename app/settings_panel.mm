@@ -51,6 +51,8 @@ const Row kRows[] = {
     {Kind::kHeading, nil, @"ขั้นสูง", nil, 0, 0, 0, false, false},
     {Kind::kSwitch, @"background_shaders", @"เตรียม shader เบื้องหลัง",
      @"กระตุกน้อยลง แต่บางอย่างอาจโผล่ช้า", 1, 0, 1, true, true},
+    {Kind::kSwitch, @"precise_pixels", @"คำนวณผิวภาพละเอียด",
+     @"หนักขึ้นและร้อนขึ้น เปิดเมื่อผิวภาพมีจุดหรือลายแปลก", 0, 0, 1, true, true},
     {Kind::kChoice, @"sync", @"การรอ GPU", @"ใช้แบบใหม่ ถ้าภาพผิดปกติให้เลือกแบบเดิม", 0, 0, 0, false, true,
      {{@"ใหม่", 0}, {@"แบบเดิม", 2}, {@"กันกะพริบ", 1}}},
     {Kind::kSwitch, @"vulkan", @"ใช้ Vulkan แทน Metal", @"ช้ากว่ามาก และตัวเลือกภาพด้านบนไม่มีผล", 0, 0, 1, true,
@@ -102,6 +104,7 @@ UIColor* AccentColor() {
 PlayerSettings LoadPlayerSettings() {
   return {
       .vulkan = Value(@"vulkan") != 0,
+      .precise_pixels = Value(@"precise_pixels") != 0,
       .background_shaders = Value(@"background_shaders") != 0,
       .sync = static_cast<int>(Value(@"sync")),
       .fill = Value(@"fill") != 0,

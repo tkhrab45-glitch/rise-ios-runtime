@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
     // are held until the GPU is done.
     std::string metal_options =
         std::string("--async_shader_compilation=") + (player.background_shaders ? "true" : "false") +
+        " --precise_interpolation=" + (player.precise_pixels ? "true" : "false") +
         " --metal_prebuild_stored_pipelines=true "
         "--memexport_await_vertex_exports=false --memexport_await_pixel_exports=false";
     // One setting per line, for tests without a new build. "metal:--name=value" is an option of the
