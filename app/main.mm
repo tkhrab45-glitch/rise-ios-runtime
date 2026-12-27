@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include <rex/app/title_app.h>
 #include <rex/gpu/graphics_system.h>
 #include <rex/platform/native_window.h>
+#include <rex/settings_registry.h>
 #include <rex/ui/ui_system.h>
 
 #import "touch_controls.h"
@@ -43,6 +45,9 @@ static rex::kernel::RecompiledModule* LoadGameLibrary() {
 // iOS stops the GPU work of an app in the background. The Vulkan driver looks this up by name and
 // waits while it is set.
 extern "C" __attribute__((used, visibility("default"))) std::atomic<int> rex_host_gpu_paused{0};
+// Submissions, blocking waits for the GPU and their microseconds, counted by the Vulkan driver.
+extern "C" __attribute__((used, visibility("default"))) std::atomic<unsigned long long>
+    rex_host_gpu_stats[3]{};
 
 namespace {
 
@@ -50,6 +55,33 @@ class RiseApp final : public rex::app::TitleApp {
  public:
   explicit RiseApp(rex::kernel::RecompiledModule& game) : TitleApp("rise", game) {}
 };
+
+// Ways to copy GPU results back to the game. A tap on the line at the top goes to the next one, to
+// compare speed and picture without a new build.
+struct TestMode {
+  const char* memexport;
+  const char* memexport_fast;
+  const char* resolve;
+};
+constexpr TestMode kTestModes[] = {
+    {"true", "false", "fast"},
+    {"true", "true", "fast"},
+    {"false", "false", "fast"},
+    {"false", "false", "none"},
+};
+
+void ApplyTestMode(int index) {
+  const TestMode& mode = kTestModes[index];
+  auto& settings = rex::GetSettingsRegistry();
+  const auto set = [&](const char* name, const char* value) {
+    if (!settings.SetText(name, value)) {
+      NSLog(@"%s was not set", name);
+    }
+  };
+  set("gpu.xenos.readback_memexport", mode.memexport);
+  set("gpu.xenos.readback_memexport_fast", mode.memexport_fast);
+  set("gpu.xenos.readback_resolve", mode.resolve);
+}
 
 void WatchForeground() {
   NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
@@ -113,6 +145,17 @@ int main(int argc, char** argv) {
         "--gpu.xenos.readback_resolve_max_kb=8",
         "--gpu.xenos.readback_memexport_fast=false",
     };
+    // One setting per line, for tests without a new build.
+    if (std::ifstream file(documents + "/settings.txt"); file) {
+      for (std::string line; std::getline(file, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+          line.pop_back();
+        }
+        if (line.starts_with("--")) {
+          settings.push_back(line);
+        }
+      }
+    }
     for (int i = 1; i < argc; ++i) {
       settings.emplace_back(argv[i]);
     }
@@ -153,13 +196,33 @@ int main(int argc, char** argv) {
                            @"the Files app, then open the app again.";
       }
 
+      __block int mode = 0;
+      controls.statusTapped = ^{
+        mode = (mode + 1) % static_cast<int>(std::size(kTestModes));
+        ApplyTestMode(mode);
+      };
+
       auto next = std::chrono::steady_clock::now();
+      unsigned long long last[3]{};
+      unsigned long long last_frame = 0;
       while (running && app.RunFrame()) {
         @autoreleasepool {
           if (const auto now = std::chrono::steady_clock::now(); now >= next) {
-            next = now + std::chrono::milliseconds(500);
+            next = now + std::chrono::milliseconds(1000);
+            const auto stats = app.GetGraphics().GetFrameStats();
+            const double frames =
+                stats.frame_count > last_frame ? stats.frame_count - last_frame : 1;
+            last_frame = stats.frame_count;
+            double per_frame[3];
+            for (int i = 0; i < 3; ++i) {
+              const unsigned long long total = rex_host_gpu_stats[i].load();
+              per_frame[i] = (total - last[i]) / frames;
+              last[i] = total;
+            }
+            // Mode, frame rate, and per frame: submissions, waits and milliseconds waited.
             controls.status = [NSString
-                stringWithFormat:@"%.1f FPS   %.0f MB   %@", app.GetGraphics().GetFrameStats().fps,
+                stringWithFormat:@"[%d]  %.1f FPS   s%.0f w%.0f %.0fms   %.0f MB   %@", mode + 1,
+                                 stats.fps, per_frame[0], per_frame[1], per_frame[2] / 1000,
                                  MemoryMegabytes(), Heat()];
           }
         }

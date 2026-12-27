@@ -153,6 +153,9 @@ constexpr Control kControls[] = {
     _status.textColor = UIColor.whiteColor;
     _status.shadowColor = UIColor.blackColor;
     _status.textAlignment = NSTextAlignmentCenter;
+    _status.userInteractionEnabled = YES;
+    [_status addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                          action:@selector(tapStatus)]];
     [self addSubview:_status];
 
     _message = [UILabel new];
@@ -165,6 +168,12 @@ constexpr Control kControls[] = {
     [self addSubview:_message];
   }
   return self;
+}
+
+- (void)tapStatus {
+  if (self.statusTapped) {
+    self.statusTapped();
+  }
 }
 
 - (void)openPad {
@@ -225,7 +234,7 @@ constexpr Control kControls[] = {
         control->x < 0 ? CGRectGetMaxX(area) + control->x : CGRectGetMinX(area) + control->x,
         control->y < 0 ? CGRectGetMaxY(area) + control->y : CGRectGetMinY(area) + control->y);
   }
-  _status.frame = CGRectMake(CGRectGetMinX(area), CGRectGetMinY(area) + 4, area.size.width, 18);
+  _status.frame = CGRectMake(CGRectGetMidX(area) - 190, CGRectGetMinY(area), 380, 36);
   _message.frame = CGRectInset(area, area.size.width * 0.26, area.size.height * 0.26);
 }
 

@@ -229,30 +229,10 @@ index b888b85..b13f35e 100644
    rexglue_add_shaders(
      rexgpu-xenos-dxbc
 diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
-index 4942adb..02c90eb 100644
+index 4942adb..39ce202 100644
 --- a/src/gpu/xenos/draw_state.cpp
 +++ b/src/gpu/xenos/draw_state.cpp
-@@ -1172,6 +1172,19 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
-       settings.half_pixel_offset.Get() &&
-       regs.Get<xenos::reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero;
-   i32 exp_bias = is_depth ? 0 : rb_copy_dest_info.copy_dest_exp_bias;
-+  if (!is_depth && dest_format_info.fixed &&
-+      (rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kUnsignedInteger ||
-+       rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kSignedInteger)) {
-+    // An integer destination stores value * 2^bias as an integer rather than as a normalized
-+    // fraction. The resolve shaders write normalized values, so the component width moves into the
-+    // bias. A title reading a 7e3 target back as raw bits (k_2_10_10_10 source, bias 10) then gets
-+    // a bias of 0 and the exact bits.
-+    u32 integer_bits = 0;
-+    for (u8 component_bits : dest_format_info.component_bits) {
-+      integer_bits = std::max(integer_bits, static_cast<u32>(component_bits));
-+    }
-+    exp_bias = std::max(exp_bias - static_cast<i32>(integer_bits), static_cast<i32>(-32));
-+  }
-   ResolveEDRAMLayout depth_edram_info;
-   depth_edram_info.packed = 0;
-   if (is_depth || rb_copy_control.depth_clear_enable) {
-@@ -1248,7 +1261,21 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+@@ -1248,7 +1248,21 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
    bool is_gamma_to_linear = static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format) ==
                                  xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
                              copy_dest_coordinate_info.is_copy_command_convert;
@@ -275,7 +255,7 @@ index 4942adb..02c90eb 100644
        (!copy_dest_info.copy_dest_exp_bias && !is_gamma_to_linear &&
         xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select) &&
         xenos::IsColorResolveFormatBitwiseEquivalent(
-@@ -1289,6 +1316,14 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+@@ -1289,6 +1303,14 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
    constants_out.dest_relative.coordinate_info = coordinate_info;
    constants_out.dest_relative.dest_info = copy_dest_info;
    constants_out.dest_relative.dest_coordinate_info = copy_dest_coordinate_info;
@@ -379,7 +359,7 @@ index 34c3352..955287e 100644
    u64 paint_submission_count = static_cast<u64>(paint_context_.submissions.size());
    if (current_paint_submission_index >= paint_submission_count) {
 diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
-index 4b9aaf2..c96141e 100644
+index 4b9aaf2..dabdbd8 100644
 --- a/src/gpu/xenos/vulkan/command_processor.cpp
 +++ b/src/gpu/xenos/vulkan/command_processor.cpp
 @@ -11,7 +11,9 @@
@@ -400,7 +380,7 @@ index 4b9aaf2..c96141e 100644
  #include <tuple>
  #include <utility>
  #include <vector>
-@@ -60,6 +63,25 @@
+@@ -60,6 +63,36 @@
  
  static_assert(GLSLANG_VERSION_MAJOR == 16);
  
@@ -414,11 +394,22 @@ index 4b9aaf2..c96141e 100644
 +      static_cast<const std::atomic<int>*>(dlsym(RTLD_DEFAULT, "rex_host_gpu_paused"));
 +  return flag && flag->load(std::memory_order_relaxed) != 0;
 +}
++
++// An iOS host may export three totals to show: submissions, blocking waits for the GPU and the
++// microseconds those took.
++std::atomic<unsigned long long>* HostGpuStats() {
++  static std::atomic<unsigned long long>* const stats =
++      static_cast<std::atomic<unsigned long long>*>(dlsym(RTLD_DEFAULT, "rex_host_gpu_stats"));
++  return stats;
++}
 +}  // namespace
 +#else
 +namespace {
 +bool HostGpuPaused() {
 +  return false;
++}
++std::atomic<unsigned long long>* HostGpuStats() {
++  return nullptr;
 +}
 +}  // namespace
 +#endif
@@ -426,7 +417,7 @@ index 4b9aaf2..c96141e 100644
  namespace rex::gpu::vulkan {
  
  namespace {
-@@ -3956,6 +3978,12 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -3956,6 +3989,12 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
    if (readback_mode == ReadbackResolveMode::kDisabled) {
      return true;
    }
@@ -439,12 +430,38 @@ index 4b9aaf2..c96141e 100644
  
    auto acquire_readback_slot = [&](ReadbackBuffer& readback, u32 index, u32 size) -> bool {
      if (readback.buffers[index] != VK_NULL_HANDLE && size <= readback.sizes[index] &&
-@@ -4875,6 +4903,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -4604,6 +4643,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
+ #endif
+     {
+       REX_PROFILE_SCOPE("Wait for the GPU");
++      const auto host_wait_start = std::chrono::steady_clock::now();
+       while (fences_awaited < fences_to_await) {
+         const u32 chunk_size =
+             static_cast<u32>(std::min(kFenceWaitChunkSize, fences_to_await - fences_awaited));
+@@ -4619,6 +4659,14 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
+         }
+         fences_awaited += chunk_size;
+       }
++      if (std::atomic<unsigned long long>* const stats = HostGpuStats()) {
++        stats[1].fetch_add(1, std::memory_order_relaxed);
++        stats[2].fetch_add(static_cast<unsigned long long>(
++                               std::chrono::duration_cast<std::chrono::microseconds>(
++                                   std::chrono::steady_clock::now() - host_wait_start)
++                                   .count()),
++                           std::memory_order_relaxed);
++      }
+     }
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+     if (fences_pending) {
+@@ -4875,6 +4923,12 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
  
  bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    REX_PROFILE_SCOPE("Submission");
 +  while (HostGpuPaused()) {
 +    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++  }
++  if (std::atomic<unsigned long long>* const stats = HostGpuStats(); stats && submission_open_) {
++    stats[0].fetch_add(1, std::memory_order_relaxed);
 +  }
    const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
    const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
