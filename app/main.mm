@@ -21,6 +21,7 @@
 #include <rex/settings_registry.h>
 #include <rex/ui/ui_system.h>
 
+#import "launcher.h"
 #import "settings_panel.h"
 #import "touch_controls.h"
 
@@ -64,6 +65,7 @@ struct MetalDriver {
   bool (*prebuild)(uint64_t*, uint64_t*) = nullptr;
   bool (*set_fill)(bool) = nullptr;
   void (*set_sync)(bool, bool) = nullptr;
+  void (*set_picture)(int, int, int, int, int, float) = nullptr;
 };
 MetalDriver g_metal;
 
@@ -94,6 +96,7 @@ void FindMetalDriver() {
   find(g_metal.prebuild, "RexMetalShaderPrebuildProgress");
   find(g_metal.set_fill, "RexMetalSetFillDisplay");
   find(g_metal.set_sync, "RexMetalSetSync");
+  find(g_metal.set_picture, "RexMetalSetPicture");
 }
 
 class RiseApp final : public rex::app::TitleApp {
@@ -184,6 +187,10 @@ int main(int argc, char** argv) {
             .firstObject.fileSystemRepresentation;
     const std::string game = documents + "/rottr-game";
 
+    UIWindow* launcher = nil;
+    if (LoadPlayerSettings().show_launcher) {
+      launcher = RunLauncher(HasMetalDriver(), @(documents.c_str()));
+    }
     const PlayerSettings player = LoadPlayerSettings();
     const bool use_metal = HasMetalDriver() && !player.vulkan;
     std::vector<std::string> settings{
@@ -237,7 +244,11 @@ int main(int argc, char** argv) {
     const bool has_game = true;
     RiseApp app(GetRecompiledModule());
 #endif
-    if (app.Init(rex::CLIArgList::Parse(settings))) {
+    const bool started = static_cast<bool>(app.Init(rex::CLIArgList::Parse(settings)));
+    launcher.hidden = YES;
+    launcher.rootViewController = nil;
+    launcher = nil;
+    if (started) {
       const bool metal = std::string_view(app.GetGraphics().GetDriverName()) == "metal";
       if (metal) {
         FindMetalDriver();
@@ -261,7 +272,15 @@ int main(int argc, char** argv) {
           g_metal.set_fill(now.fill);
         }
         if (metal && g_metal.set_sync) {
-          g_metal.set_sync(now.early_signals, now.old_sync);
+          g_metal.set_sync(now.sync == 2, now.sync == 1);
+        }
+        if (metal && g_metal.set_picture) {
+          const CGSize screen = UIScreen.mainScreen.nativeBounds.size;
+          g_metal.set_picture(
+              now.frame_limit,
+              now.output_height ? now.output_height
+                                : static_cast<int>(MIN(screen.width, screen.height)),
+              now.scaler, now.antialiasing, now.anisotropic, now.picture_size);
         }
       };
       apply();

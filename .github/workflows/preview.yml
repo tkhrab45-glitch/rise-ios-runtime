@@ -1,0 +1,41 @@
+name: Settings pages
+
+on:
+  push:
+    paths: ["app/launcher.*", "app/settings_panel.*", "app/preview/**", ".github/workflows/preview.yml"]
+  workflow_dispatch:
+
+jobs:
+  pictures:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir -p Preview.app
+          xcrun -sdk iphonesimulator clang++ -std=gnu++20 -fobjc-arc -target arm64-apple-ios18.0-simulator \
+            app/launcher.mm app/settings_panel.mm app/preview/main.mm -o Preview.app/rise \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics
+          sed -e 's/${MACOSX_BUNDLE_EXECUTABLE_NAME}/rise/' -e 's/${MACOSX_BUNDLE_GUI_IDENTIFIER}/org.rise.preview/' \
+            -e 's/${CMAKE_OSX_DEPLOYMENT_TARGET}/18.0/' -e 's/iPhoneOS/iPhoneSimulator/' app/Info.plist.in > Preview.app/Info.plist
+          plutil -lint Preview.app/Info.plist
+          codesign --force --sign - Preview.app
+      - name: Pictures
+        run: |
+          xcrun simctl list devicetypes | grep -i 'pro max'
+          id=$(xcrun simctl create shot com.apple.CoreSimulator.SimDeviceType.iPhone-14-Pro-Max || \
+               xcrun simctl create shot com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max)
+          xcrun simctl boot "$id" && xcrun simctl bootstatus "$id"
+          xcrun simctl install "$id" Preview.app
+          mkdir -p shots
+          for page in run sharp middle end game; do
+            xcrun simctl launch --terminate-running-process "$id" org.rise.preview "$page"
+            sleep 6
+            xcrun simctl io "$id" screenshot "shots/$page.png"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: shots

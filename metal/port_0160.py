@@ -56,6 +56,82 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
 }
 
 """ + place)
+# The picture settings of the app.
+def swap(old, new):
+    global text
+    assert text.count(old) == 1, old
+    text = text.replace(old, new)
+swap("DEFINE_bool(metal_prebuild_stored_pipelines, false,",
+     "DECLARE_bool(metal_presenter_use_metalfx);\nDEFINE_bool(metal_prebuild_stored_pipelines, false,")
+swap("std::atomic<bool> g_fill_display{false};\n", """std::atomic<bool> g_fill_display{false};
+
+// Rows of the drawable, the way the guest picture is brought to that size, and the filter for
+// jagged edges.
+std::atomic<int> g_drawable_height{720};
+int g_scaler = 0;
+int g_antialiasing = 0;
+float g_picture_size = 1.0f;
+""")
+swap("void AnswerDrawableAspectRatio(UIView* view) {\n", """CGFloat DrawableHeight(id, SEL) {
+  return CGFloat(g_drawable_height.load(std::memory_order_relaxed));
+}
+
+void AnswerDrawableAspectRatio(UIView* view) {
+  class_addMethod([view class], NSSelectorFromString(@"xeniaDrawableHeight"),
+                  reinterpret_cast<IMP>(&DrawableHeight), "d@:");
+""")
+swap("  rex::Result<void> Initialize(rex::IDriverContext& context) override {\n", """  // UI thread.
+  void SetPicture(int height, int scaler, int antialiasing, float size) {
+    const bool resized = g_drawable_height.exchange(height, std::memory_order_relaxed) != height;
+    g_scaler = scaler;
+    g_antialiasing = antialiasing;
+    g_picture_size = size;
+#if TARGET_OS_IPHONE
+    if (view_) {
+      view_.transform = CGAffineTransformMakeScale(size, size);
+      view_.superview.backgroundColor = UIColor.blackColor;
+    }
+#endif
+    if (window_ && resized) {
+      window_->RefreshSurfaceSize();
+    }
+    ApplyPicture();
+  }
+
+  rex::Result<void> Initialize(rex::IDriverContext& context) override {
+""")
+swap("        presenter->AddUIDrawerFromUIThread(&overlay_drawer_, 0);\n",
+     "        presenter->AddUIDrawerFromUIThread(&overlay_drawer_, 0);\n        ApplyPicture();\n")
+swap(" private:\n  void QueuePark() {\n", """ private:
+  // UI thread. Does nothing before a title is attached, which calls it again.
+  void ApplyPicture() {
+    xe::ui::Presenter* presenter = graphics_system_ ? graphics_system_->presenter() : nullptr;
+    if (!presenter) {
+      return;
+    }
+    using PostEffect = xe::gpu::CommandProcessor::SwapPostEffect;
+    graphics_system_->command_processor()->SetDesiredSwapPostEffect(
+        g_antialiasing == 2   ? PostEffect::kFxaaExtreme
+        : g_antialiasing == 1 ? PostEffect::kFxaa
+                              : PostEffect::kNone);
+    cvars::metal_presenter_use_metalfx = g_scaler == 3;
+    using Config = xe::ui::Presenter::GuestOutputPaintConfig;
+    Config config = presenter->GetGuestOutputPaintConfigFromUIThread();
+    config.SetEffect(g_scaler == 1   ? Config::Effect::kCas
+                     : g_scaler == 2 ? Config::Effect::kFsr
+                                     : Config::Effect::kBilinear);
+    presenter->SetGuestOutputPaintConfigFromUIThread(config);
+  }
+
+  void QueuePark() {
+""")
+swap("  last_passes = passes;\n", """  REXGPU_INFO("Metal: picture limit {}, height {}, scaler {}, antialiasing {}, anisotropic {}, "
+              "size {:.0f}%; low power mode {}",
+              cvars::framerate_limit, g_drawable_height.load(std::memory_order_relaxed), g_scaler,
+              g_antialiasing, cvars::anisotropic_override, g_picture_size * 100.0f,
+              NSProcessInfo.processInfo.lowPowerModeEnabled ? "on" : "off");
+  last_passes = passes;
+""")
 # The numbers the app shows.
 text += """
 extern "C" __attribute__((visibility("default"))) uint64_t RexMetalGpuWaitNanoseconds() {
@@ -66,6 +142,16 @@ extern "C" __attribute__((visibility("default"))) uint64_t RexMetalGpuWaitNanose
 extern "C" __attribute__((visibility("default"))) void RexMetalSetSync(bool early, bool block) {
   xe::gpu::metal::gpu_timing.hold_all_signals.store(!early, std::memory_order_relaxed);
   xe::gpu::metal::gpu_timing.block_polls.store(block, std::memory_order_relaxed);
+}
+
+// UI thread only, before or after the title starts. A limit of 0 is the game's own rate.
+extern "C" __attribute__((visibility("default"))) void RexMetalSetPicture(
+    int frame_limit, int height, int scaler, int antialiasing, int anisotropic, float size) {
+  cvars::framerate_limit = uint32_t(frame_limit);
+  cvars::anisotropic_override = anisotropic;
+  if (hosted::metal::MetalDriver* driver = hosted::metal::MetalDriver::Current()) {
+    driver->SetPicture(height, scaler, antialiasing, size);
+  }
 }
 """
 open(path, "w").write(text)

@@ -18,7 +18,7 @@ set(RISE_BUNDLE_ID "org.riserecomp.ios" CACHE STRING "Bundle identifier")
 
 add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 
-add_executable(rise MACOSX_BUNDLE main.mm touch_controls.mm settings_panel.mm)
+add_executable(rise MACOSX_BUNDLE main.mm launcher.mm touch_controls.mm settings_panel.mm)
 target_link_libraries(rise PRIVATE rex::sdk SDL3::SDL3 "-framework Foundation" "-framework UIKit"
                                    "-framework QuartzCore" "-framework CoreGraphics")
 target_compile_options(rise PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
