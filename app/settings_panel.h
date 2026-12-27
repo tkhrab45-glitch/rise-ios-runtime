@@ -6,7 +6,7 @@
 struct PlayerSettings {
   bool vulkan;              // draw with Vulkan although the app has the Metal driver
   bool background_shaders;  // compile new shaders while the game goes on
-  int sync;                 // 0 normal, 1 wait for the GPU at every poll, 2 early signals
+  int sync;                 // 0 no wait within a frame, 1 wait at every poll, 2 wait once a frame
   bool fill;                // stretch the picture over the whole screen
   bool show_status;
   bool show_controls;

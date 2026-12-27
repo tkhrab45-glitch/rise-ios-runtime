@@ -1,11 +1,21 @@
 diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
-index dbc9886ca..ded63f14d 100644
+index dbc9886ca..ae45a4359 100644
 --- a/src/xenia/gpu/command_processor.h
 +++ b/src/xenia/gpu/command_processor.h
-@@ -286,6 +286,9 @@ class CommandProcessor {
+@@ -285,7 +285,18 @@ class CommandProcessor {
+   // waits for GPU output recorded into these pages that hasn't reached guest
    // RAM yet, where signals aren't held behind it (output under a read watch).
    // The read then sees it, and the write lands over it.
-   virtual void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length) {}
+-  virtual void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length) {}
++  // The site is the caller's line, to tell the waits apart in reports.
++  virtual void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length,
++                                int site = __builtin_LINE()) {}
++  // For constants loaded from memory a shader exported to and the GPU has yet
++  // to write: what the same load of the frame before got, or null to wait.
++  const uint32_t* TakeExportedConstants(uint32_t index, uint32_t address,
++                                        uint32_t size_dwords) {
++    return nullptr;
++  }
 +  // Whether a memory poll waits for the GPU to get to a held-back signal, or
 +  // goes on checking the value, which a guest thread may write long before.
 +  bool PollsBlockOnHeldSignals() const { return true; }
@@ -13,18 +23,19 @@ index dbc9886ca..ded63f14d 100644
    // TakeMemexportSignalSubmission covers - fences and interrupts are held back
    // behind, or 0 if it has completed.
 diff --git a/src/xenia/gpu/metal/metal_command_processor.cc b/src/xenia/gpu/metal/metal_command_processor.cc
-index bb46dcbb9..491b4b264 100644
+index bb46dcbb9..d45b1b1ef 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.cc
 +++ b/src/xenia/gpu/metal/metal_command_processor.cc
-@@ -859,6 +859,7 @@ void MetalCommandProcessor::NoteMemexportRangesWritten() {
+@@ -859,6 +859,8 @@ void MetalCommandProcessor::NoteMemexportRangesWritten() {
    for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
      uint32_t base_bytes = memexport_range.base_address_dwords << 2;
      shared_memory_->RangeWrittenByGpu(base_bytes, memexport_range.size_bytes);
 +    NoteUnwatchedGpuWrite(base_bytes, memexport_range.size_bytes);
++    NoteExportedRange(base_bytes, memexport_range.size_bytes);
      if (watch && memexport_range.size_bytes &&
          base_bytes < SharedMemory::kBufferSize) {
        memexport_watch_pending_.emplace_back(
-@@ -1222,6 +1223,11 @@ bool MetalCommandProcessor::SetupContext() {
+@@ -1222,6 +1224,11 @@ bool MetalCommandProcessor::SetupContext() {
    InitResolveReadWatch();
    resolve_read_callback_ = memory_->RegisterPhysicalMemoryReadCallback(
        ResolveReadCallbackThunk, this);
@@ -36,7 +47,7 @@ index bb46dcbb9..491b4b264 100644
  
    // Initialize primitive processor (index/primitive conversion like D3D12).
    primitive_processor_ = std::make_unique<MetalPrimitiveProcessor>(
-@@ -1445,6 +1451,16 @@ uint64_t MetalCommandProcessor::GetHeldGpuWritesSubmission() {
+@@ -1445,6 +1452,16 @@ uint64_t MetalCommandProcessor::GetHeldGpuWritesSubmission() {
    // Output a read watch guards makes a CPU access of it wait instead: held
    // behind the rest only (not watchable), and behind all of it again once the
    // watch has given up.
@@ -53,7 +64,7 @@ index bb46dcbb9..491b4b264 100644
    uint64_t submission =
        !resolve_read_watch_disabled_.load(std::memory_order_relaxed)
            ? resolve_unwatched_last_submission_
-@@ -1817,8 +1833,79 @@ void MetalCommandProcessor::NoteWatchedGpuWrite(uint32_t address,
+@@ -1817,8 +1834,79 @@ void MetalCommandProcessor::NoteWatchedGpuWrite(uint32_t address,
        std::max(watched_gpu_writes_page_max_, (address + length - 1) >> 12);
  }
  
@@ -133,7 +144,155 @@ index bb46dcbb9..491b4b264 100644
    if (watched_gpu_writes_page_min_ > watched_gpu_writes_page_max_ || !length) {
      return 0;
    }
-@@ -2422,6 +2509,7 @@ MTL::CommandBuffer* MetalCommandProcessor::CreateAccountedCommandBuffer(
+@@ -1869,8 +1957,120 @@ uint64_t MetalCommandProcessor::UnfinishedGpuWriteSubmission(uint32_t address,
+   return submission;
+ }
+ 
++void MetalCommandProcessor::NoteExportedRange(uint32_t address,
++                                              uint32_t length) {
++  address &= 0x1FFFFFFF;
++  if (resolve_read_callback_ || !length ||
++      address >= SharedMemory::kBufferSize) {
++    return;
++  }
++  const uint32_t end =
++      address + std::min(length, SharedMemory::kBufferSize - address);
++  const size_t recent = std::min(exported_ranges_.size(), size_t(8));
++  for (size_t i = 0; i < recent; ++i) {
++    ExportedRange& range = exported_ranges_[exported_ranges_.size() - 1 - i];
++    if (range.frame == frame_current_ && address <= range.end &&
++        range.start <= end) {
++      range.start = std::min(range.start, address);
++      range.end = std::max(range.end, end);
++      return;
++    }
++  }
++  if (exported_ranges_.size() < 4096) {
++    exported_ranges_.push_back({address, end, frame_current_});
++  }
++}
++
++void MetalCommandProcessor::CollectExportedLoads() {
++  const uint64_t completed = GetCompletedSubmission();
++  for (ExportedLoad& load : exported_loads_) {
++    while (!load.pending.empty() && load.pending.front().second <= completed) {
++      const uint32_t* source = memory_->TranslatePhysical<const uint32_t*>(
++          load.pending.front().first);
++      load.values.assign(source, source + (load.key & 0xFFFF));
++      load.valid = true;
++      load.pending.pop_front();
++    }
++  }
++}
++
++const uint32_t* MetalCommandProcessor::TakeExportedConstants(
++    uint32_t index, uint32_t address, uint32_t size_dwords) {
++  constexpr size_t kMaxLoads = 256;
++  constexpr uint32_t kMinSameFrames = 3;
++  if (resolve_read_callback_ || !size_dwords || exported_ranges_.empty()) {
++    return nullptr;
++  }
++  const uint32_t start = address & 0x1FFFFFFF;
++  const uint32_t end = start + size_dwords * uint32_t(sizeof(uint32_t));
++  if (std::none_of(exported_ranges_.begin(), exported_ranges_.end(),
++                   [&](const ExportedRange& range) {
++                     return start < range.end && end > range.start;
++                   })) {
++    return nullptr;
++  }
++  const size_t place = exported_load_keys_.size();
++  if (place >= kMaxLoads) {
++    return nullptr;
++  }
++  const uint32_t key = (index << 16) | size_dwords;
++  exported_load_keys_.push_back(key);
++  if (exported_loads_.size() <= place) {
++    exported_loads_.emplace_back();
++  }
++  CollectExportedLoads();
++  ExportedLoad& load = exported_loads_[place];
++  if (load.key != key) {
++    load.key = key;
++    load.valid = false;
++    load.pending.clear();
++  }
++  gpu_timing.exported_loads.fetch_add(1, std::memory_order_relaxed);
++  if (load.valid) {
++    gpu_timing.last_load[0].store(index, std::memory_order_relaxed);
++    gpu_timing.last_load[1].store(size_dwords, std::memory_order_relaxed);
++    gpu_timing.last_load[2].store(start, std::memory_order_relaxed);
++    for (uint32_t i = 0; i < 4; ++i) {
++      gpu_timing.last_load[3 + i].store(
++          i < size_dwords ? xe::byte_swap(load.values[i]) : 0,
++          std::memory_order_relaxed);
++    }
++  }
++  // Exports and resolves alike.
++  const uint64_t submission =
++      UnfinishedUnwatchedGpuWrite(address, end - start);
++  load.pending.emplace_back(start, submission);
++  if (!submission) {
++    return nullptr;
++  }
++  if (!gpu_timing.late_constants.load(std::memory_order_relaxed) ||
++      !load.valid || exported_loads_same_frames_ < kMinSameFrames ||
++      place >= exported_load_keys_last_frame_.size() ||
++      exported_load_keys_last_frame_[place] != key) {
++    return nullptr;
++  }
++  gpu_timing.late_loads.fetch_add(1, std::memory_order_relaxed);
++  return load.values.data();
++}
++
++void MetalCommandProcessor::EndExportedLoadsFrame() {
++  if (resolve_read_callback_) {
++    return;
++  }
++  CollectExportedLoads();
++  exported_loads_same_frames_ =
++      exported_load_keys_ == exported_load_keys_last_frame_
++          ? exported_loads_same_frames_ + 1
++          : 0;
++  exported_load_keys_last_frame_.swap(exported_load_keys_);
++  exported_load_keys_.clear();
++  std::erase_if(exported_ranges_, [&](const ExportedRange& range) {
++    return range.frame + 4 < frame_current_;
++  });
++}
++
+ void MetalCommandProcessor::AwaitGpuWritesTo(uint32_t physical_address,
+-                                             uint32_t length) {
++                                             uint32_t length, int site) {
+   resolve_writes_.Read(physical_address, length);
+   uint64_t submission = UnfinishedGpuWriteSubmission(physical_address, length);
+   if (!submission) {
+@@ -1882,6 +2082,17 @@ void MetalCommandProcessor::AwaitGpuWritesTo(uint32_t physical_address,
+   }
+   AwaitSubmissionCompletion(submission);
+   NoteGpuWait(GpuWaitReason::kResolveBeforeGuestRead, wait_start_ns);
++  for (GpuTiming::Site& entry : gpu_timing.sites) {
++    const int line = entry.line.load(std::memory_order_relaxed);
++    if (line && line != site) {
++      continue;
++    }
++    entry.line.store(site, std::memory_order_relaxed);
++    entry.ns.fetch_add(GetSteadyTimeNs() - wait_start_ns,
++                       std::memory_order_relaxed);
++    entry.count.fetch_add(1, std::memory_order_relaxed);
++    break;
++  }
+ }
+ 
+ void MetalCommandProcessor::PollCompletedSubmission() {
+@@ -2178,6 +2389,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
+   if (primitive_processor_ && frame_open_) {
+     primitive_processor_->EndFrame();
+     closed_frames_.push_back({frame_current_, submission_current_});
++    EndExportedLoadsFrame();
+     ++frame_current_;
+     frame_draw_index_ = 0;
+     frame_open_ = false;
+@@ -2422,6 +2634,7 @@ MTL::CommandBuffer* MetalCommandProcessor::CreateAccountedCommandBuffer(
      ++command_buffer_kind_counts_[size_t(kind)];
      SCOPE_profile_cpu_i("gpu", "MetalCommandProcessor::AddGpuTimeHandler");
      AddGpuTimeHandler(command_buffer, kind);
@@ -141,7 +300,7 @@ index bb46dcbb9..491b4b264 100644
    }
    return command_buffer;
  }
-@@ -2549,6 +2637,10 @@ void MetalCommandProcessor::NoteGpuWait(GpuWaitReason reason,
+@@ -2549,6 +2762,10 @@ void MetalCommandProcessor::NoteGpuWait(GpuWaitReason reason,
                                          int64_t wait_start_ns) {
    frame_gpu_wait_ns_[size_t(reason)] += GetSteadyTimeNs() - wait_start_ns;
    ++frame_gpu_wait_counts_[size_t(reason)];
@@ -152,7 +311,7 @@ index bb46dcbb9..491b4b264 100644
  }
  
  void MetalCommandProcessor::CommitAndAwait(MTL::CommandBuffer* command_buffer,
-@@ -4813,6 +4905,7 @@ bool MetalCommandProcessor::IssueCopy() {
+@@ -4813,6 +5030,7 @@ bool MetalCommandProcessor::IssueCopy() {
    // read once a fence or interrupt tells it the GPU got past the resolve.
    if (shared_memory_->is_zero_copy()) {
      resolve_last_submission_ = submission_current_;
@@ -160,7 +319,7 @@ index bb46dcbb9..491b4b264 100644
      // With the read watch, a CPU access of the output waits for this
      // submission instead, so guest signals needn't
      // (GetHeldGpuWritesSubmission).
-@@ -5116,6 +5209,7 @@ MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
+@@ -5116,6 +5334,7 @@ MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
    ++submission_current_;
    ++command_buffer_kind_counts_[size_t(next_submission_kind_)];
    AddGpuTimeHandler(current_command_buffer_, next_submission_kind_);
@@ -168,7 +327,7 @@ index bb46dcbb9..491b4b264 100644
    next_submission_kind_ = CommandBufferKind::kSubmissionOther;
    pending_completion_handlers_.fetch_add(1, std::memory_order_relaxed);
    current_command_buffer_->addCompletedHandler(
-@@ -5611,6 +5705,7 @@ void MetalCommandProcessor::EndRenderEncoder() {
+@@ -5611,6 +5830,7 @@ void MetalCommandProcessor::EndRenderEncoder() {
    current_render_encoder_ = nullptr;
    render_enc_.Attach(nullptr, nullptr);
    ++command_buffer_render_passes_;
@@ -177,18 +336,23 @@ index bb46dcbb9..491b4b264 100644
      current_render_pass_descriptor_->release();
      current_render_pass_descriptor_ = nullptr;
 diff --git a/src/xenia/gpu/metal/metal_command_processor.h b/src/xenia/gpu/metal/metal_command_processor.h
-index ffed40489..4b4640f85 100644
+index ffed40489..ba60ceb62 100644
 --- a/src/xenia/gpu/metal/metal_command_processor.h
 +++ b/src/xenia/gpu/metal/metal_command_processor.h
-@@ -447,6 +447,7 @@ class MetalCommandProcessor : public CommandProcessor,
+@@ -446,7 +446,11 @@ class MetalCommandProcessor : public CommandProcessor,
+   void OnGuestWaitBegin() override;
    void OnGuestWaitEnd() override;
    void AwaitGpuWritesBeforeGuestRead() override;
-   void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length) override;
+-  void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length) override;
++  void AwaitGpuWritesTo(uint32_t physical_address, uint32_t length,
++                        int site = __builtin_LINE()) override;
++  const uint32_t* TakeExportedConstants(uint32_t index, uint32_t address,
++                                        uint32_t size_dwords);
 +  bool PollsBlockOnHeldSignals() const;
    uint64_t GetHeldGpuWritesSubmission() override;
    void SubmitBeforeShortMemoryPoll() override { PrepareForWait(); }
    void PollCompletedSubmission() override;
-@@ -1379,6 +1380,18 @@ class MetalCommandProcessor : public CommandProcessor,
+@@ -1379,6 +1383,40 @@ class MetalCommandProcessor : public CommandProcessor,
    uint32_t watched_gpu_writes_page_min_ = UINT32_MAX;
    uint32_t watched_gpu_writes_page_max_ = 0;
    void NoteWatchedGpuWrite(uint32_t address, uint32_t length);
@@ -204,14 +368,36 @@ index ffed40489..4b4640f85 100644
 +  std::vector<UnwatchedGpuWrite> unwatched_gpu_writes_;
 +  uint32_t unwatched_gpu_writes_min_ = UINT32_MAX;
 +  uint32_t unwatched_gpu_writes_max_ = 0;
++  // TakeExportedConstants. The memory exported to in the last frames, and for
++  // each load of constants from it in a frame, in order, what the last one the
++  // GPU is done with gave. Used while the frames make the same loads.
++  struct ExportedRange {
++    uint32_t start;
++    uint32_t end;
++    uint64_t frame;
++  };
++  struct ExportedLoad {
++    uint32_t key = 0;
++    bool valid = false;
++    std::vector<uint32_t> values;
++    std::deque<std::pair<uint32_t, uint64_t>> pending;  // address, submission
++  };
++  void NoteExportedRange(uint32_t address, uint32_t length);
++  void CollectExportedLoads();
++  void EndExportedLoadsFrame();
++  std::vector<ExportedRange> exported_ranges_;
++  std::vector<ExportedLoad> exported_loads_;
++  std::vector<uint32_t> exported_load_keys_;
++  std::vector<uint32_t> exported_load_keys_last_frame_;
++  uint32_t exported_loads_same_frames_ = 0;
    // The latest submission not yet complete that wrote watched output into the
    // range, or 0.
    uint64_t UnfinishedGpuWriteSubmission(uint32_t address, uint32_t length);
 diff --git a/src/xenia/gpu/metal/metal_compile_activity.h b/src/xenia/gpu/metal/metal_compile_activity.h
-index 5fff08c26..a522a51bd 100644
+index 5fff08c26..4e6f7b275 100644
 --- a/src/xenia/gpu/metal/metal_compile_activity.h
 +++ b/src/xenia/gpu/metal/metal_compile_activity.h
-@@ -131,6 +131,16 @@ struct GpuTiming {
+@@ -131,6 +131,30 @@ struct GpuTiming {
    // or for the queue to hand out a command buffer while all of them are in
    // flight.
    std::atomic<uint64_t> wait_ticks{0};
@@ -225,11 +411,25 @@ index 5fff08c26..a522a51bd 100644
 +  std::atomic<bool> hold_all_signals{true};
 +  // Whether a memory poll of the command processor waits for held signals.
 +  std::atomic<bool> block_polls{false};
++  // Whether constants loaded from shader exports may be those of the frame
++  // before instead of making the command processor wait for the GPU, how many
++  // loads there were, how many did, and the last one, to tell what it is.
++  std::atomic<bool> late_constants{true};
++  std::atomic<uint64_t> exported_loads{0};
++  std::atomic<uint64_t> late_loads{0};
++  std::atomic<uint32_t> last_load[7]{};  // index, dwords, address, 4 floats
++  // The waits before reads of GPU output, by the line that asked.
++  struct Site {
++    std::atomic<int> line{0};
++    std::atomic<uint64_t> ns{0};
++    std::atomic<uint64_t> count{0};
++  };
++  Site sites[12];
    // mach_absolute_time ticks the command processor thread spent waiting on the
    // guest (CommandProcessor::OnGuestWaitBegin/End), less the GPU waits inside.
    // One value, stored once at a wait's begin and once at its end, so a reader
 diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
-index 80a33cdd0..97366879e 100644
+index 80a33cdd0..95b4de50c 100644
 --- a/src/xenia/gpu/pm4_command_processor_implement.h
 +++ b/src/xenia/gpu/pm4_command_processor_implement.h
 @@ -1109,7 +1109,14 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
@@ -248,3 +448,23 @@ index 80a33cdd0..97366879e 100644
            continue;
          }
        }
+@@ -1781,8 +1788,17 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_LOAD_ALU_CONSTANT(
+         index, size_dwords, address);
+   }
+ 
+-  COMMAND_PROCESSOR::AwaitGpuWritesTo(address, size_dwords * sizeof(uint32_t));
+-  auto xlat_address = (uint32_t*)memory_->TranslatePhysical(address);
++  const uint32_t* exported_before =
++      type == 0 ? COMMAND_PROCESSOR::TakeExportedConstants(index, address,
++                                                           size_dwords)
++                : nullptr;
++  if (!exported_before) {
++    COMMAND_PROCESSOR::AwaitGpuWritesTo(address,
++                                        size_dwords * sizeof(uint32_t));
++  }
++  auto xlat_address = exported_before
++                          ? const_cast<uint32_t*>(exported_before)
++                          : (uint32_t*)memory_->TranslatePhysical(address);
+ 
+   switch (type) {
+     case 0:  // ALU

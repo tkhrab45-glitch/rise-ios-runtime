@@ -65,6 +65,7 @@ struct MetalDriver {
   bool (*prebuild)(uint64_t*, uint64_t*) = nullptr;
   bool (*set_fill)(bool) = nullptr;
   void (*set_sync)(bool, bool) = nullptr;
+  void (*set_late)(bool) = nullptr;
   void (*set_picture)(int, int, int, int, int, float) = nullptr;
 };
 MetalDriver g_metal;
@@ -97,6 +98,7 @@ void FindMetalDriver() {
   find(g_metal.set_fill, "RexMetalSetFillDisplay");
   find(g_metal.set_sync, "RexMetalSetSync");
   find(g_metal.set_picture, "RexMetalSetPicture");
+  find(g_metal.set_late, "RexMetalSetLateConstants");
 }
 
 class RiseApp final : public rex::app::TitleApp {
@@ -272,7 +274,10 @@ int main(int argc, char** argv) {
           g_metal.set_fill(now.fill);
         }
         if (metal && g_metal.set_sync) {
-          g_metal.set_sync(now.sync == 2, now.sync == 1);
+          g_metal.set_sync(false, now.sync == 1);
+        }
+        if (metal && g_metal.set_late) {
+          g_metal.set_late(now.sync == 0);
         }
         if (metal && g_metal.set_picture) {
           const CGSize screen = UIScreen.mainScreen.nativeBounds.size;

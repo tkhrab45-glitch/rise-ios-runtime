@@ -51,11 +51,40 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
               !timing.hold_all_signals.load() ? "early"
               : timing.block_polls.load()     ? "held, polls wait"
                                               : "held");
+  // The lines that waited for GPU output, and the constants loaded from it.
+  static uint64_t last_site_ns[std::size(timing.sites)];
+  static uint64_t last_site_counts[std::size(timing.sites)];
+  static uint64_t last_loads = 0;
+  static uint64_t last_late = 0;
+  std::string sites;
+  for (size_t i = 0; i < std::size(timing.sites); ++i) {
+    const uint64_t ns = timing.sites[i].ns.load(std::memory_order_relaxed);
+    const uint64_t count = timing.sites[i].count.load(std::memory_order_relaxed);
+    if (count != last_site_counts[i]) {
+      sites += fmt::format(" line {} {:.1f} ms in {:.2f},", timing.sites[i].line.load(),
+                           double(ns - last_site_ns[i]) * 1e-6 / frames,
+                           double(count - last_site_counts[i]) / frames);
+    }
+    last_site_ns[i] = ns;
+    last_site_counts[i] = count;
+  }
+  const uint64_t loads = timing.exported_loads.load(std::memory_order_relaxed);
+  const uint64_t late = timing.late_loads.load(std::memory_order_relaxed);
+  const auto& load = timing.last_load;
+  const auto number = [&](size_t i) { return std::bit_cast<float>(load[i].load()); };
+  REXGPU_INFO("Metal: late constants {}, per frame {:.2f} of {:.2f} loads; last c{} x{} at {:08X}: "
+              "{:g} {:g} {:g} {:g}; reads waited:{}",
+              timing.late_constants.load() ? "on" : "off", double(late - last_late) / frames,
+              double(loads - last_loads) / frames, load[0].load() / 4, load[1].load(),
+              load[2].load(), number(3), number(4), number(5), number(6), sites);
+  last_loads = loads;
+  last_late = late;
   last_passes = passes;
   last_buffers = buffers;
 }
 
 """ + place)
+text = text.replace("#include <atomic>\n", "#include <atomic>\n#include <bit>\n", 1)
 # The picture settings of the app.
 def swap(old, new):
     global text
@@ -142,6 +171,11 @@ extern "C" __attribute__((visibility("default"))) uint64_t RexMetalGpuWaitNanose
 extern "C" __attribute__((visibility("default"))) void RexMetalSetSync(bool early, bool block) {
   xe::gpu::metal::gpu_timing.hold_all_signals.store(!early, std::memory_order_relaxed);
   xe::gpu::metal::gpu_timing.block_polls.store(block, std::memory_order_relaxed);
+}
+
+// Whether constants a shader wrote may be those of the frame before.
+extern "C" __attribute__((visibility("default"))) void RexMetalSetLateConstants(bool late) {
+  xe::gpu::metal::gpu_timing.late_constants.store(late, std::memory_order_relaxed);
 }
 
 // UI thread only, before or after the title starts. A limit of 0 is the game's own rate.
