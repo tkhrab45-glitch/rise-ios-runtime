@@ -8,6 +8,8 @@
 #include <chrono>
 #include <fstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <SDL3/SDL_hints.h>
@@ -51,6 +53,44 @@ extern "C" __attribute__((used, visibility("default"))) std::atomic<unsigned lon
 
 namespace {
 
+// The Metal driver of a private copy of the app. The system refuses it below iOS 26, and the app
+// then draws with Vulkan.
+struct MetalDriver {
+  void (*set_paused)(bool) = nullptr;
+  uint64_t (*busy_ns)() = nullptr;
+  uint64_t (*wait_ns)() = nullptr;
+  uint64_t (*backlog)() = nullptr;
+  bool (*prebuild)(uint64_t*, uint64_t*) = nullptr;
+};
+MetalDriver g_metal;
+
+bool HasMetalDriver() {
+  if (@available(iOS 26.0, *)) {
+    NSString* path = [NSBundle.mainBundle.privateFrameworksPath
+        stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"];
+    return [NSFileManager.defaultManager fileExistsAtPath:path];
+  }
+  return false;
+}
+
+// After the runtime has loaded the driver.
+void FindMetalDriver() {
+  NSString* path = [NSBundle.mainBundle.privateFrameworksPath
+      stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"];
+  void* library = dlopen(path.fileSystemRepresentation, RTLD_LAZY | RTLD_NOLOAD);
+  if (!library) {
+    return;
+  }
+  const auto find = [&](auto& function, const char* name) {
+    function = reinterpret_cast<std::decay_t<decltype(function)>>(dlsym(library, name));
+  };
+  find(g_metal.set_paused, "RexMetalSetPaused");
+  find(g_metal.busy_ns, "RexMetalGpuBusyNanoseconds");
+  find(g_metal.wait_ns, "RexMetalGpuWaitNanoseconds");
+  find(g_metal.backlog, "RexMetalShaderBacklog");
+  find(g_metal.prebuild, "RexMetalShaderPrebuildProgress");
+}
+
 class RiseApp final : public rex::app::TitleApp {
  public:
   explicit RiseApp(rex::kernel::RecompiledModule& game) : TitleApp("rise", game) {}
@@ -90,12 +130,18 @@ void WatchForeground() {
                        queue:nil
                   usingBlock:^(NSNotification*) {
                     rex_host_gpu_paused.store(1);
+                    if (g_metal.set_paused) {
+                      g_metal.set_paused(true);
+                    }
                   }];
   [center addObserverForName:UIApplicationDidBecomeActiveNotification
                       object:nil
                        queue:nil
                   usingBlock:^(NSNotification*) {
                     rex_host_gpu_paused.store(0);
+                    if (g_metal.set_paused) {
+                      g_metal.set_paused(false);
+                    }
                   }];
 }
 
@@ -138,14 +184,19 @@ int main(int argc, char** argv) {
         "--title.game_root=" + game,
         "--hid.shared_pads=true",
         "--kernel.headless=true",
-        "--gpu.driver=vulkan",
+        HasMetalDriver() ? "--gpu.driver=metal" : "--gpu.driver=vulkan",
         "--gpu.vulkan.async_skip_incomplete_frames=false",
         "--gpu.anisotropic_override=-1",
         "--gpu.xenos.readback_resolve=fast",
         "--gpu.xenos.readback_resolve_max_kb=8",
         "--gpu.xenos.readback_memexport_fast=false",
     };
-    // One setting per line, for tests without a new build.
+    // The game reads what vertex shaders export, so the renderer waits for that output.
+    std::string metal_options =
+        "--async_shader_compilation=false --metal_prebuild_stored_pipelines=true "
+        "--memexport_await_vertex_exports=true";
+    // One setting per line, for tests without a new build. "metal:--name=value" is an option of the
+    // Metal driver.
     if (std::ifstream file(documents + "/settings.txt"); file) {
       for (std::string line; std::getline(file, line);) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
@@ -153,9 +204,12 @@ int main(int argc, char** argv) {
         }
         if (line.starts_with("--")) {
           settings.push_back(line);
+        } else if (line.starts_with("metal:--")) {
+          metal_options += " " + line.substr(6);
         }
       }
     }
+    setenv("REX_METAL_OPTIONS", metal_options.c_str(), 1);
     for (int i = 1; i < argc; ++i) {
       settings.emplace_back(argv[i]);
     }
@@ -172,6 +226,10 @@ int main(int argc, char** argv) {
     RiseApp app(GetRecompiledModule());
 #endif
     if (app.Init(rex::CLIArgList::Parse(settings))) {
+      const bool metal = std::string_view(app.GetGraphics().GetDriverName()) == "metal";
+      if (metal) {
+        FindMetalDriver();
+      }
       TouchControls* controls = nil;
       if (const auto window = app.GetUI().GetNativeWindow();
           window && window->type == rex::NativeWindow::Type::kUIKit) {
@@ -198,6 +256,9 @@ int main(int argc, char** argv) {
 
       __block int mode = 0;
       controls.statusTapped = ^{
+        if (metal) {
+          return;
+        }
         mode = (mode + 1) % static_cast<int>(std::size(kTestModes));
         ApplyTestMode(mode);
       };
@@ -205,6 +266,8 @@ int main(int argc, char** argv) {
       auto next = std::chrono::steady_clock::now();
       unsigned long long last[3]{};
       unsigned long long last_frame = 0;
+      uint64_t last_busy = 0;
+      uint64_t last_wait = 0;
       while (running && app.RunFrame()) {
         @autoreleasepool {
           if (const auto now = std::chrono::steady_clock::now(); now >= next) {
@@ -213,6 +276,27 @@ int main(int argc, char** argv) {
             const double frames =
                 stats.frame_count > last_frame ? stats.frame_count - last_frame : 1;
             last_frame = stats.frame_count;
+            if (metal) {
+              // Per frame: milliseconds the GPU works and milliseconds waited for it.
+              const uint64_t busy = g_metal.busy_ns ? g_metal.busy_ns() : 0;
+              const uint64_t wait = g_metal.wait_ns ? g_metal.wait_ns() : 0;
+              uint64_t done = 0;
+              uint64_t total = 0;
+              NSString* shaders = @"";
+              if (g_metal.prebuild && g_metal.prebuild(&done, &total)) {
+                shaders = [NSString stringWithFormat:@"   shaders %llu/%llu", done, total];
+              } else if (const uint64_t left = g_metal.backlog ? g_metal.backlog() : 0) {
+                shaders = [NSString stringWithFormat:@"   shaders %llu", left];
+              }
+              controls.status = [NSString
+                  stringWithFormat:@"[M]  %.1f FPS   gpu %.0fms wait %.0fms   %.0f MB   %@%@",
+                                   stats.fps, (busy - last_busy) / frames / 1e6,
+                                   (wait - last_wait) / frames / 1e6, MemoryMegabytes(), Heat(),
+                                   shaders];
+              last_busy = busy;
+              last_wait = wait;
+              continue;
+            }
             double per_frame[3];
             for (int i = 0; i < 3; ++i) {
               const unsigned long long total = rex_host_gpu_stats[i].load();

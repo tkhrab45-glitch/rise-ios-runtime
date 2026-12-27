@@ -19,7 +19,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Built XeniOS of an earlier run
+        id: xenios
+        uses: actions/cache/restore@v4
+        with:
+          path: xenios
+          key: xenios-tree-${{ env.XENIOS_COMMIT }}-1
+
       - name: Get XeniOS
+        if: steps.xenios.outputs.cache-hit != 'true'
         run: |
           xcodebuild -version
           command -v ninja || brew install ninja
@@ -41,6 +49,7 @@ jobs:
           exit 1
 
       - name: Build the host shader tool
+        if: steps.xenios.outputs.cache-hit != 'true'
         run: |
           set -o pipefail
           cd xenios
@@ -51,6 +60,7 @@ jobs:
           echo "XENIA_SHADER_CC=$tool" >> "$GITHUB_ENV"
 
       - name: Build the XeniOS libraries
+        if: steps.xenios.outputs.cache-hit != 'true'
         run: |
           set -o pipefail
           cd xenios
@@ -62,6 +72,13 @@ jobs:
               -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC" && \
             cmake --build build-ios --target xenia-ios-version && \
             cmake --build build-ios --target xenia-gpu-metal xenia-gpu xenia-ui-metal xenia-ui -- -k 0; } 2>&1 | tee ../xenios.log
+
+      - name: Keep the built XeniOS
+        if: steps.xenios.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: xenios
+          key: xenios-tree-${{ env.XENIOS_COMMIT }}-1
 
       - name: Build the runtime libraries the driver links
         run: |
