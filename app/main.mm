@@ -196,7 +196,8 @@ int main(int argc, char** argv) {
         "--gpu.xenos.readback_resolve_max_kb=8",
         "--gpu.xenos.readback_memexport_fast=false",
         // About a tenth of a second, so that a slow frame does not leave the device without sound.
-        "--apu.max_queued_frames=20",
+        "--apu.max_queued_frames=8",
+        "--apu.force_stereo=true",
         "--apu.gain=" + std::to_string(player.volume),
     };
     // The game reads what vertex shaders export, so the renderer waits for that output.

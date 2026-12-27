@@ -43,6 +43,138 @@ index 843e581..f93ea84 100644
    void* layer = nullptr;
    /** The SDL_Window of an SDL backed window on every platform, otherwise null. */
    void* sdl = nullptr;
+diff --git a/src/apu/audio_system.cpp b/src/apu/audio_system.cpp
+index c90b8cb..98659ee 100644
+--- a/src/apu/audio_system.cpp
++++ b/src/apu/audio_system.cpp
+@@ -8,6 +8,11 @@
+ #include <deque>
+ #include <mutex>
+ #include <thread>
++#include <vector>
++
++#if defined(__APPLE__)
++#include <pthread.h>
++#endif
+ 
+ #include <rex/apu/audio_driver.h>
+ #include <rex/logging/log_category.h>
+@@ -53,6 +58,19 @@ struct AudioSystem::State {
+   std::array<Slot, kMaxStreams> slots;
+   u32 next_generation = 1;
+ 
++#if defined(__APPLE__)
++  // iOS asks for 1024 samples at once. Mixing them inside its callback asks the title for four
++  // frames in a row and then for none, and a title that mixes into a ring of that size never sees
++  // the ring move. A thread mixes one frame at a time instead, and the callback takes from here.
++  std::mutex ready_mutex;
++  std::vector<f32> ready;
++  size_t ready_read = 0;
++  size_t ready_size = 0;
++  u32 ready_channels = 0;
++  size_t ready_target = 2048;
++  std::thread pacer;
++#endif
++
+   std::thread thread;
+   std::mutex wake_mutex;
+   std::condition_variable wake;
+@@ -264,6 +282,26 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
+   auto make_fill = [this] {
+     return rex::apu::AudioFill([this](std::span<f32> samples, u32 channels) {
+       State& s = *state_;
++#if defined(__APPLE__)
++      {
++        std::lock_guard lock(s.ready_mutex);
++        if (s.ready_channels != channels) {
++          s.ready_channels = channels;
++          s.ready.assign(size_t{16384} * channels, 0.0f);
++          s.ready_read = 0;
++          s.ready_size = 0;
++        }
++        s.ready_target = std::clamp<size_t>(samples.size() / channels * 2, 1024, 8192);
++        const size_t count = std::min(samples.size(), s.ready_size);
++        for (size_t i = 0; i < count; ++i) {
++          samples[i] = s.ready[s.ready_read];
++          s.ready_read = (s.ready_read + 1) % s.ready.size();
++        }
++        s.ready_size -= count;
++        std::fill(samples.begin() + count, samples.end(), 0.0f);
++        return;
++      }
++#endif
+       std::lock_guard lock(s.mix_mutex);
+       s.pad = false;
+       size_t done = 0;
+@@ -289,6 +327,56 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
+       s.reopen_failed = true;
+     }
+   }
++#if defined(__APPLE__)
++  s.pacer = std::thread([this] {
++    pthread_setname_np("Audio Pacer");
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    State& s = *state_;
++    std::vector<f32> period;
++    for (;;) {
++      auto wait = std::chrono::microseconds(1500);
++      u32 channels = 0;
++      size_t frames = 0;
++      size_t target = 0;
++      {
++        std::lock_guard lock(s.ready_mutex);
++        channels = s.ready_channels;
++        target = s.ready_target;
++        frames = channels ? s.ready_size / channels : 0;
++      }
++      if (channels && frames < target) {
++        const auto started = Clock::now();
++        {
++          std::lock_guard lock(s.mix_mutex);
++          s.mix_period(channels);
++          period.assign(s.out.begin(), s.out.begin() + s.out_samples);
++          s.out_pos = s.out_samples;
++        }
++        {
++          std::lock_guard lock(s.ready_mutex);
++          if (s.ready_channels == channels) {
++            size_t write = (s.ready_read + s.ready_size) % s.ready.size();
++            for (const f32 sample : period) {
++              s.ready[write] = sample;
++              write = (write + 1) % s.ready.size();
++            }
++            s.ready_size += period.size();
++          }
++        }
++        // A period lasts 5.33 ms. A little less makes up for what the device took, and still
++        // leaves the title time to mix between two frames.
++        const auto spacing = std::chrono::microseconds(frames < target / 4 ? 3000 : 4500);
++        const auto used =
++            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started);
++        wait = std::max(spacing - used, std::chrono::microseconds(500));
++      }
++      std::unique_lock lock(s.wake_mutex);
++      if (s.wake.wait_for(lock, wait, [&] { return s.stop; })) {
++        break;
++      }
++    }
++  });
++#endif
+   s.thread = std::thread([this, make_fill, wanted_channels] {
+     State& s = *state_;
+     auto next = Clock::now() + kPeriod;
+@@ -359,6 +447,11 @@ void AudioSystem::Stop() {
+   }
+   state_->wake.notify_all();
+   state_->thread.join();
++#if defined(__APPLE__)
++  if (state_->pacer.joinable()) {
++    state_->pacer.join();
++  }
++#endif
+   state_->driver = nullptr;
+   state_->channels = 2;
+ }
 diff --git a/src/base/memory_posix.cpp b/src/base/memory_posix.cpp
 index 8bcc8d1..1082a3a 100644
 --- a/src/base/memory_posix.cpp
