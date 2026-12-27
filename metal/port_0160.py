@@ -24,30 +24,13 @@ text = text.replace(call, call + "    ReportWaits(frames);\n")
 place = "void OnGuestOutputRefreshed() {"
 assert text.count(place) == 1
 text = text.replace(place, """void ReportWaits(uint32_t frames) {
-  static constexpr const char* kNames[] = {"memexport", "query", "fence", "trace", "uniforms",
-                                           "resolve", "upload", "scaled copy", "snapshot", "dump",
-                                           "guest read"};
-  static uint64_t last_ns[std::size(kNames)];
-  static uint64_t last_counts[std::size(kNames)];
   static uint64_t last_passes = 0;
   static uint64_t last_buffers = 0;
   auto& timing = xe::gpu::metal::gpu_timing;
-  std::string text;
-  for (size_t i = 0; i < std::size(kNames); ++i) {
-    const uint64_t ns = timing.reason_ns[i].load(std::memory_order_relaxed);
-    const uint64_t count = timing.reason_counts[i].load(std::memory_order_relaxed);
-    if (count != last_counts[i]) {
-      text += fmt::format(" {} {:.1f} ms in {:.1f},", kNames[i],
-                          double(ns - last_ns[i]) * 1e-6 / frames,
-                          double(count - last_counts[i]) / frames);
-    }
-    last_ns[i] = ns;
-    last_counts[i] = count;
-  }
   const uint64_t passes = timing.render_passes.load(std::memory_order_relaxed);
   const uint64_t buffers = timing.command_buffers.load(std::memory_order_relaxed);
-  REXGPU_INFO("Metal: per frame, waits:{} {:.0f} render passes, {:.1f} command buffers, signals {}",
-              text, double(passes - last_passes) / frames, double(buffers - last_buffers) / frames,
+  REXGPU_INFO("Metal: per frame, {:.0f} render passes, {:.1f} command buffers, signals {}",
+              double(passes - last_passes) / frames, double(buffers - last_buffers) / frames,
               !timing.hold_all_signals.load() ? "early"
               : timing.block_polls.load()     ? "held, polls wait"
                                               : "held");
@@ -186,7 +169,7 @@ extern "C" __attribute__((visibility("default"))) void RexMetalSetPicture(
 """
 open(path, "w").write(text)
 
-# XeniOS 2.4.7 asks the kernel for the title too.
+# XeniOS asks the kernel for the title too.
 import os
 shim = os.path.join(os.path.dirname(path), "shim/xenia/kernel/kernel_state.h")
 text = open(shim).read()

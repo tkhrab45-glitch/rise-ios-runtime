@@ -14,8 +14,8 @@ jobs:
     timeout-minutes: 180
     env:
       REXGLUE_TAG: v0.16.0
-      # XeniOS 2.4.7
-      XENIOS_COMMIT: fa4ca2ec0
+      # XeniOS 2.4.9
+      XENIOS_COMMIT: c746871b7
       DRIVER_REPO: https://github.com/ibuhs/AmazingSpidermaniOS
     steps:
       - uses: actions/checkout@v4
@@ -107,8 +107,8 @@ jobs:
           set -o pipefail
           git clone --quiet "$DRIVER_REPO" driver-repo
           D=$PWD/driver-repo/metal-driver
-          # XeniOS has this one already.
-          rm "$D/patches/presenter-lost-signal.patch"
+          # For older versions of XeniOS.
+          rm "$D"/patches/*.patch
           git -C xenios apply "$PWD"/metal/patches/*.patch
           python3 metal/port_0160.py "$D/metal_driver.mm"
           bash metal/build.sh "$PWD/xenios" "$PWD/xenios/build-ios" "$D" "$PWD/src" "$PWD/rexlibs" \
