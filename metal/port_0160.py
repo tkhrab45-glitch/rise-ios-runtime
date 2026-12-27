@@ -55,7 +55,7 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
   static uint64_t last_site_ns[std::size(timing.sites)];
   static uint64_t last_site_counts[std::size(timing.sites)];
   static uint64_t last_loads = 0;
-  static uint64_t last_late = 0;
+  static uint64_t last_copies = 0;
   std::string sites;
   for (size_t i = 0; i < std::size(timing.sites); ++i) {
     const uint64_t ns = timing.sites[i].ns.load(std::memory_order_relaxed);
@@ -68,17 +68,13 @@ text = text.replace(place, """void ReportWaits(uint32_t frames) {
     last_site_ns[i] = ns;
     last_site_counts[i] = count;
   }
-  const uint64_t loads = timing.exported_loads.load(std::memory_order_relaxed);
-  const uint64_t late = timing.late_loads.load(std::memory_order_relaxed);
-  const auto& load = timing.last_load;
-  const auto number = [&](size_t i) { return std::bit_cast<float>(load[i].load()); };
-  REXGPU_INFO("Metal: late constants {}, per frame {:.2f} of {:.2f} loads; last c{} x{} at {:08X}: "
-              "{:g} {:g} {:g} {:g}; reads waited:{}",
-              timing.late_constants.load() ? "on" : "off", double(late - last_late) / frames,
-              double(loads - last_loads) / frames, load[0].load() / 4, load[1].load(),
-              load[2].load(), number(3), number(4), number(5), number(6), sites);
+  const uint64_t loads = timing.gpu_constant_loads.load(std::memory_order_relaxed);
+  const uint64_t copies = timing.gpu_constant_copies.load(std::memory_order_relaxed);
+  REXGPU_INFO("Metal: GPU constants {}, per frame {:.1f} loads and {:.1f} copies; reads waited:{}",
+              timing.gpu_constants.load() ? "on" : "off", double(loads - last_loads) / frames,
+              double(copies - last_copies) / frames, sites);
   last_loads = loads;
-  last_late = late;
+  last_copies = copies;
   last_passes = passes;
   last_buffers = buffers;
 }
@@ -173,9 +169,9 @@ extern "C" __attribute__((visibility("default"))) void RexMetalSetSync(bool earl
   xe::gpu::metal::gpu_timing.block_polls.store(block, std::memory_order_relaxed);
 }
 
-// Whether constants a shader wrote may be those of the frame before.
+// Whether the GPU passes constants shaders wrote on to the draws by itself.
 extern "C" __attribute__((visibility("default"))) void RexMetalSetLateConstants(bool late) {
-  xe::gpu::metal::gpu_timing.late_constants.store(late, std::memory_order_relaxed);
+  xe::gpu::metal::gpu_timing.gpu_constants.store(late, std::memory_order_relaxed);
 }
 
 // UI thread only, before or after the title starts. A limit of 0 is the game's own rate.
