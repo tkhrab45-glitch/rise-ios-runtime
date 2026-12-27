@@ -28,6 +28,8 @@ const Row kRows[] = {
     {Kind::kHeading, nil, @"ภาพ", nil, 0, 0, 0, false, true},
     {Kind::kChoice, @"frame_limit", @"เฟรมเรต", @"เกมนี้ล็อกไว้ที่ 30 เลือกต่ำลงแล้วเครื่องร้อนน้อยลง", 0, 0, 0,
      false, true, {{@"ตามเกม", 0}, {@"24", 24}, {@"20", 20}}},
+    {Kind::kChoice, @"scene_height", @"ความละเอียดฉากในเกม", @"ต่ำลงแล้วลื่นขึ้นและร้อนน้อยลง เมนูยังคมเท่าเดิม", 576, 0, 0,
+     true, true, {{@"576p", 576}, {@"640p", 640}, {@"720p", 720}}},
     {Kind::kChoice, @"output_height", @"ความละเอียดภาพบนจอ", @"เกมวาดที่ 720p แล้วขยายเป็นขนาดนี้", 720, 0, 0,
      false, true, {{@"720p", 720}, {@"900p", 900}, {@"1080p", 1080}, {@"เต็มจอ", 0}}},
     {Kind::kChoice, @"scaler", @"ขยายภาพให้คม", @"FSR กับ MetalFX เห็นผลเมื่อเลือกสูงกว่า 720p", 0, 0, 0,
@@ -62,12 +64,12 @@ const Row kRows[] = {
 
 struct Preset {
   NSString* name;
-  float frame_limit, output_height, scaler, antialiasing, anisotropic;
+  float frame_limit, scene_height, output_height, scaler, antialiasing, anisotropic;
 };
 const Preset kPresets[] = {
-    {@"ประหยัดแบต", 24, 720, 0, 0, 0},
-    {@"ลื่นไหล", 0, 720, 0, 0, -1},
-    {@"คมชัด", 0, 1080, 3, 1, 5},
+    {@"ประหยัดแบต", 24, 576, 720, 0, 0, 0},
+    {@"ลื่นไหล", 0, 576, 720, 0, 0, -1},
+    {@"คมชัด", 0, 720, 1080, 3, 1, 5},
 };
 
 float Value(NSString* key) {
@@ -105,6 +107,7 @@ PlayerSettings LoadPlayerSettings() {
   return {
       .vulkan = Value(@"vulkan") != 0,
       .precise_pixels = Value(@"precise_pixels") != 0,
+      .scene_height = static_cast<int>(Value(@"scene_height")),
       .background_shaders = Value(@"background_shaders") != 0,
       .sync = static_cast<int>(Value(@"sync")),
       .fill = Value(@"fill") != 0,
@@ -134,6 +137,7 @@ NSArray<NSString*>* PresetNames() {
 void ApplyPreset(NSInteger index) {
   const Preset& preset = kPresets[index];
   Save(@"frame_limit", preset.frame_limit);
+  Save(@"scene_height", preset.scene_height);
   Save(@"output_height", preset.output_height);
   Save(@"scaler", preset.scaler);
   Save(@"antialiasing", preset.antialiasing);
@@ -144,6 +148,7 @@ NSInteger CurrentPreset() {
   for (size_t i = 0; i < std::size(kPresets); ++i) {
     const Preset& preset = kPresets[i];
     if (Value(@"frame_limit") == preset.frame_limit &&
+        Value(@"scene_height") == preset.scene_height &&
         Value(@"output_height") == preset.output_height && Value(@"scaler") == preset.scaler &&
         Value(@"antialiasing") == preset.antialiasing &&
         Value(@"anisotropic") == preset.anisotropic) {

@@ -232,6 +232,12 @@ int main(int argc, char** argv) {
       }
     }
     setenv("REX_METAL_OPTIONS", metal_options.c_str(), 1);
+    // Read by the game's library. 1152x640 is a size the game has itself.
+    setenv("RISE_SCENE_SIZE",
+           player.scene_height == 576   ? "1024x576"
+           : player.scene_height == 640 ? "1152x640"
+                                        : "",
+           1);
     for (int i = 1; i < argc; ++i) {
       settings.emplace_back(argv[i]);
     }

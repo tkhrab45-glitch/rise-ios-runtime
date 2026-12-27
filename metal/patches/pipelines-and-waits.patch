@@ -182,6 +182,61 @@ index 115804cde..7993dd73e 100644
    // Performs the first await_count held-back signals, waiting for the GPU, and
    // any after them whose submission has completed or that were held for too
    // long, awaiting those.
+diff --git a/src/xenia/gpu/metal/metal_command_processor.cc b/src/xenia/gpu/metal/metal_command_processor.cc
+index 8ee9b7eb8..97cc5fee9 100644
+--- a/src/xenia/gpu/metal/metal_command_processor.cc
++++ b/src/xenia/gpu/metal/metal_command_processor.cc
+@@ -2911,6 +2911,7 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
+ #if XE_PLATFORM_IOS
+   if (pass_observer_) {
+     pass_observer_->Draw(primitive_processing_result.host_draw_vertex_count);
++    pass_observer_->DrawPixelShader(pixel_shader);
+   }
+ #endif
+ 
+diff --git a/src/xenia/gpu/metal/metal_command_processor.h b/src/xenia/gpu/metal/metal_command_processor.h
+index 38b2ba519..c974dc165 100644
+--- a/src/xenia/gpu/metal/metal_command_processor.h
++++ b/src/xenia/gpu/metal/metal_command_processor.h
+@@ -92,6 +92,7 @@ class MetalCommandProcessor : public CommandProcessor,
+   void SetPassObserver(MetalPassObserver* observer) {
+     pass_observer_ = observer;
+   }
++  MetalPassObserver* pass_observer() const { return pass_observer_; }
+   bool SetPassObserverIfNone(MetalPassObserver* observer) {
+     if (pass_observer_) {
+       return false;
+diff --git a/src/xenia/gpu/metal/metal_pass_observer.h b/src/xenia/gpu/metal/metal_pass_observer.h
+index ba5b2ec8d..6d87911e5 100644
+--- a/src/xenia/gpu/metal/metal_pass_observer.h
++++ b/src/xenia/gpu/metal/metal_pass_observer.h
+@@ -11,6 +11,7 @@
+ #define XENIA_GPU_METAL_METAL_PASS_OBSERVER_H_
+ 
+ #include <cstdint>
++#include <string>
+ 
+ #include "xenia/base/platform.h"
+ 
+@@ -22,6 +23,7 @@ class RenderPassDescriptor;
+ 
+ namespace xe {
+ namespace gpu {
++class Shader;
+ namespace metal {
+ 
+ // What an encoder of work outside the draw passes is for (see
+@@ -56,6 +58,10 @@ class MetalPassObserver {
+   // After a draw call of host_vertices vertices has been recorded into the
+   // open pass.
+   virtual void Draw(uint32_t host_vertices) = 0;
++  // The pixel shader of that draw, or null.
++  virtual void DrawPixelShader(const Shader* pixel_shader) {}
++  // A texture loaded from guest memory, in words.
++  virtual void Upload(const std::string& what) {}
+   // When the pass ends; stored_targets is what MetalRenderTargetCache::EndPass
+   // returned.
+   virtual void EndPass(MTL::RenderPassDescriptor* descriptor,
 diff --git a/src/xenia/gpu/metal/metal_pipeline_cache.cc b/src/xenia/gpu/metal/metal_pipeline_cache.cc
 index 491d8a014..780df9f61 100644
 --- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
@@ -622,6 +677,37 @@ index 000000000..1c8c652e1
 +}  // namespace xe
 +
 +#endif  // XENIA_GPU_METAL_METAL_PIPELINE_REPORT_H_
+diff --git a/src/xenia/gpu/metal/metal_texture_cache.cc b/src/xenia/gpu/metal/metal_texture_cache.cc
+index ee7783aa7..aab9ff8fd 100644
+--- a/src/xenia/gpu/metal/metal_texture_cache.cc
++++ b/src/xenia/gpu/metal/metal_texture_cache.cc
+@@ -19,6 +19,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "third_party/fmt/include/fmt/format.h"
+ #include "xenia/base/assert.h"
+ #include "xenia/base/autorelease_pool_mac.h"
+ #include "xenia/base/bit_stream.h"
+@@ -1268,6 +1269,18 @@ bool MetalTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+     metal_texture.used_submission_ = current_submission;
+   }
+ 
++#if XE_PLATFORM_IOS
++  if (MetalPassObserver* const observer = command_processor_->pass_observer()) {
++    observer->Upload(fmt::format(
++        "{}x{}x{} {} {:08X}{}{}{}{}", width, height, depth * array_size,
++        FormatInfo::GetName(key.format), load_base ? parts[0].guest_address
++                                     : parts[1].guest_address,
++        load_base ? " base" : "", load_mips ? " mips" : "",
++        reads_gpu_memory ? " gpu" : "",
++        direct_view ? " direct" : ""));
++  }
++#endif
++
+   ScopedAutoreleasePool autorelease_pool;
+   const uint32_t group_width_log2 =
+       load_shader_info.GetGuestXBlocksPerGroupLog2();
 diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
 index 485331544..14634b407 100644
 --- a/src/xenia/gpu/pm4_command_processor_implement.h
@@ -715,16 +801,17 @@ index a8e26f613..b9bfe4068 100644
        spv::OpINotEqual, type_bool_,
        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, bool_constant_scalar,
 diff --git a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
-index efd2edddb..7cd883ca6 100644
+index efd2edddb..f80ac1c2c 100644
 --- a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
 +++ b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.cc
-@@ -19,19 +19,15 @@
+@@ -19,19 +19,16 @@
  #include "xenia/base/cvar.h"
  #include "xenia/base/filesystem.h"
  #include "xenia/base/logging.h"
 -#include "xenia/emulator.h"
  #include "xenia/gpu/gpu_flags.h"
  #include "xenia/gpu/graphics_system.h"
++#include "xenia/gpu/shader.h"
  #include "xenia/gpu/metal/metal_command_processor.h"
 -#include "xenia/kernel/kernel_state.h"
 -#include "xenia/patcher/patcher.h"
@@ -739,7 +826,7 @@ index efd2edddb..7cd883ca6 100644
              "Seconds between frames whose draw passes are timed and written to "
              "metal_pass_metrics_file: render target shapes, load and store "
              "actions, draw counts and GPU time, never frame content. 0 times "
-@@ -118,8 +114,7 @@ MetalPassMetrics::Events MetalPassMetrics::CountEvents(const PassStats& s) {
+@@ -118,8 +115,7 @@ MetalPassMetrics::Events MetalPassMetrics::CountEvents(const PassStats& s) {
  
  std::unique_ptr<MetalPassObserver> MetalPassMetrics::Make(
      MetalCommandProcessor& command_processor, uint32_t title_id) {
@@ -749,7 +836,7 @@ index efd2edddb..7cd883ca6 100644
      return nullptr;
    }
    return std::make_unique<MetalPassMetrics>(
-@@ -135,7 +130,7 @@ MetalPassMetrics::MetalPassMetrics(MetalCommandProcessor& command_processor,
+@@ -135,7 +131,7 @@ MetalPassMetrics::MetalPassMetrics(MetalCommandProcessor& command_processor,
      : command_processor_(command_processor),
        device_(device),
        title_id_(title_id),
@@ -758,7 +845,15 @@ index efd2edddb..7cd883ca6 100644
        file_(std::move(file)),
        interval_(interval) {
    // The first frame is timed after one interval, past loading.
-@@ -292,63 +287,7 @@ void MetalPassMetrics::AddEvents() {
+@@ -248,6 +244,7 @@ void MetalPassMetrics::Start() {
+   frames_.clear();
+   passes_.clear();
+   works_.clear();
++  uploads_.clear();
+   samples_used_ = 0;
+   MetalRenderTargetCache* cache = command_processor_.render_target_cache();
+   events_at_start_ = cache ? CountEvents(cache->pass_stats()) : Events{};
+@@ -292,63 +289,7 @@ void MetalPassMetrics::AddEvents() {
    events_at_start_ = now;
  }
  
@@ -823,7 +918,33 @@ index efd2edddb..7cd883ca6 100644
  
  void MetalPassMetrics::BeginPass(MTL::RenderPassDescriptor* descriptor) {
    // What happened since the previous pass began is that pass's.
-@@ -620,114 +559,70 @@ uint32_t MetalPassMetrics::Write() {
+@@ -404,6 +345,25 @@ void MetalPassMetrics::Draw(uint32_t host_vertices) {
+   }
+ }
+ 
++void MetalPassMetrics::DrawPixelShader(const Shader* pixel_shader) {
++  constexpr size_t kMaxShaders = 6;
++  if (!FrameHasPass() || !pixel_shader) {
++    return;
++  }
++  auto& shaders = passes_.back().pixel_shaders;
++  if (shaders.size() < kMaxShaders &&
++      std::find(shaders.begin(), shaders.end(), pixel_shader) ==
++          shaders.end()) {
++    shaders.push_back(pixel_shader);
++  }
++}
++
++void MetalPassMetrics::Upload(const std::string& what) {
++  if (frames_.size() == 1) {
++    uploads_.push_back(what);
++  }
++}
++
+ void MetalPassMetrics::EndPass(MTL::RenderPassDescriptor* descriptor,
+                                uint32_t stored_targets) {
+   if (!FrameHasPass()) {
+@@ -620,114 +580,99 @@ uint32_t MetalPassMetrics::Write() {
    if (!frame_count) {
      return 0;
    }
@@ -903,33 +1024,13 @@ index efd2edddb..7cd883ca6 100644
 -      uint64_t bytes = pixels * PassFormatBytes(att.format);
 -      if (att.load == 'L') {
 -        load_bytes += bytes * pass.samples;
--      }
--      if (att.store == 'S') {
--        store_bytes += bytes * pass.samples;
--      }
--      fmt::format_to(it, "{}\"{}:{}{}\"", a ? "," : "",
--                     PassFormatName(att.format), char(att.load),
--                     char(att.store));
--    }
--    fmt::format_to(it, "],\"loadKB\":{},\"storeKB\":{},\"ev\":{{",
--                   load_bytes >> 10, store_bytes >> 10);
--    write_events(pass.events);
--    fmt::format_to(it, "}}}}");
 +    pass_ms += std::max(pass.ms, 0.0);
 +    vertex_ms += std::max(pass.vs_ms, 0.0);
 +    fragment_ms += std::max(pass.fs_ms, 0.0);
 +    draws += pass.draws;
 +    vertices += pass.vertices;
 +    order.push_back(p);
-   }
--  fmt::format_to(it, "]");
--  // The frames after it: their totals.
--  if (frame_count > 1) {
--    fmt::format_to(it, ",\"more\":[");
--    for (size_t f = 1; f < frame_count; ++f) {
--      fmt::format_to(it, "{}{{", f > 1 ? "," : "");
--      write_frame(f);
--      fmt::format_to(it, "}}");
++  }
 +  fmt::format_to(it,
 +                 "GPU {:.1f} ms of {:.1f}; {} passes {:.1f} ms (vertex {:.1f}, "
 +                 "fragment {:.1f}), {} draws, {} k vertices;",
@@ -939,23 +1040,21 @@ index efd2edddb..7cd883ca6 100644
 +    const auto& [ms, n] = frame_times[0].work[k];
 +    if (n) {
 +      fmt::format_to(it, " {} {:.1f} ms in {},", kMetalWorkNames[k], ms, n);
-     }
--    fmt::format_to(it, "]");
-   }
--  fmt::format_to(it, "}}\n");
--
--  std::error_code error;
--  std::filesystem::create_directories(file_.parent_path(), error);
--  FILE* f = filesystem::OpenFile(file_, "ab");
--  if (!f) {
--    XELOGW("Pass metrics: can't write {}",
--           xe::strip_pii(xe::path_to_utf8(file_)));
--    return 0;
++    }
++  }
 +  fmt::format_to(it, " rest {:.1f} ms", frame_times[0].gap_ms);
 +  pass_metrics_log(fmt::to_string(out));
 +  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
 +    return passes_[a].ms > passes_[b].ms;
 +  });
++  constexpr size_t kUploadsPerLine = 12;
++  for (size_t i = 0; i < uploads_.size();) {
++    std::string line = "uploads";
++    for (size_t n = 0; n < kUploadsPerLine && i < uploads_.size(); ++n, ++i) {
++      line += (n ? "; " : ": ") + uploads_[i];
++    }
++    pass_metrics_log(line);
++  }
 +  constexpr size_t kPassesPerLine = 6, kPassesLogged = 36;
 +  for (size_t i = 0; i < std::min(order.size(), kPassesLogged);) {
 +    out.clear();
@@ -966,7 +1065,9 @@ index efd2edddb..7cd883ca6 100644
 +                     pass.fs_ms, pass.width, pass.height);
 +      if (pass.area_height && pass.area_height != pass.height) {
 +        fmt::format_to(it, "/{}", pass.area_height);
-+      }
+       }
+-      if (att.store == 'S') {
+-        store_bytes += bytes * pass.samples;
 +      if (pass.samples > 1) {
 +        fmt::format_to(it, " {}x", pass.samples);
 +      }
@@ -975,13 +1076,61 @@ index efd2edddb..7cd883ca6 100644
 +                       char(att.load), char(att.store));
 +      }
 +      fmt::format_to(it, " d{} v{}k", pass.draws, pass.vertices / 1000);
++      if (pass.ms > 0.3) {
++        for (const Shader* shader : pass.pixel_shaders) {
++          fmt::format_to(it, " {:016X}", shader->ucode_data_hash());
++        }
++      }
 +      for (size_t e = 0; e < kEventCount; ++e) {
 +        if (pass.events[e]) {
 +          fmt::format_to(it, " {}={}", kEventKeys[e], pass.events[e]);
 +        }
-+      }
-+    }
+       }
+-      fmt::format_to(it, "{}\"{}:{}{}\"", a ? "," : "",
+-                     PassFormatName(att.format), char(att.load),
+-                     char(att.store));
+     }
+-    fmt::format_to(it, "],\"loadKB\":{},\"storeKB\":{},\"ev\":{{",
+-                   load_bytes >> 10, store_bytes >> 10);
+-    write_events(pass.events);
+-    fmt::format_to(it, "}}}}");
+-  }
+-  fmt::format_to(it, "]");
+-  // The frames after it: their totals.
+-  if (frame_count > 1) {
+-    fmt::format_to(it, ",\"more\":[");
+-    for (size_t f = 1; f < frame_count; ++f) {
+-      fmt::format_to(it, "{}{{", f > 1 ? "," : "");
+-      write_frame(f);
+-      fmt::format_to(it, "}}");
 +    pass_metrics_log(fmt::to_string(out));
++  }
++  // What the longest pass works out for its pixels, once for each shader.
++  constexpr size_t kMaxShadersLogged = 12, kMaxShaderText = 24000;
++  if (!order.empty()) {
++    for (const Shader* shader : passes_[order[0]].pixel_shaders) {
++      const uint64_t hash = shader->ucode_data_hash();
++      if (shaders_logged_.size() >= kMaxShadersLogged ||
++          std::find(shaders_logged_.begin(), shaders_logged_.end(), hash) !=
++              shaders_logged_.end()) {
++        continue;
++      }
++      shaders_logged_.push_back(hash);
++      pass_metrics_log(
++          fmt::format("pixel shader {:016X}:\n{}", hash,
++                      shader->ucode_disassembly().substr(0, kMaxShaderText)));
+     }
+-    fmt::format_to(it, "]");
+-  }
+-  fmt::format_to(it, "}}\n");
+-
+-  std::error_code error;
+-  std::filesystem::create_directories(file_.parent_path(), error);
+-  FILE* f = filesystem::OpenFile(file_, "ab");
+-  if (!f) {
+-    XELOGW("Pass metrics: can't write {}",
+-           xe::strip_pii(xe::path_to_utf8(file_)));
+-    return 0;
    }
 -  fwrite(out.data(), 1, out.size(), f);
 -  fclose(f);
@@ -994,7 +1143,7 @@ index efd2edddb..7cd883ca6 100644
  }
  
 diff --git a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h
-index c1eb540e3..bc0c271c9 100644
+index c1eb540e3..ffb3df3fb 100644
 --- a/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h
 +++ b/src/xenia/ui/ios/gpu_lab/metal_pass_metrics.h
 @@ -33,6 +33,9 @@ namespace metal {
@@ -1007,3 +1156,29 @@ index c1eb540e3..bc0c271c9 100644
  // Times up to three frames in a row every interval and appends to a JSON Lines
  // file: per pass the render target shape, load and store actions, draws,
  // vertices, the resolves and transfers around it and its GPU time; the work
+@@ -58,6 +61,8 @@ class MetalPassMetrics : public MetalPassObserver {
+ 
+   void BeginPass(MTL::RenderPassDescriptor* descriptor) override;
+   void Draw(uint32_t host_vertices) override;
++  void DrawPixelShader(const Shader* pixel_shader) override;
++  void Upload(const std::string& what) override;
+   void EndPass(MTL::RenderPassDescriptor* descriptor,
+                uint32_t stored_targets) override;
+   void AddCommandBuffer(MTL::CommandBuffer* command_buffer) override;
+@@ -85,6 +90,7 @@ class MetalPassMetrics : public MetalPassObserver {
+     uint32_t draws = 0;
+     uint64_t vertices = 0;
+     Events events{};
++    std::vector<const Shader*> pixel_shaders;  // the first few
+     int first_sample = -1;  // of its 4 in samples_
+     // GPU time: its share of the frame, its vertex and fragment stages.
+     double ms = -1.0, vs_ms = -1.0, fs_ms = -1.0;
+@@ -147,6 +153,8 @@ class MetalPassMetrics : public MetalPassObserver {
+   std::chrono::steady_clock::time_point last_swap_;
+   double typical_frame_ms_ = 0.0;
+   std::vector<Frame> frames_;
++  std::vector<std::string> uploads_;  // of the first frame
++  std::vector<uint64_t> shaders_logged_;
+   std::vector<Pass> passes_;
+   std::vector<Work> works_;
+   uint32_t samples_used_ = 0;
