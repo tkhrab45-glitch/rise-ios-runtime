@@ -4,6 +4,7 @@
 
 @interface LauncherController : UIViewController
 - (void)scrollTo:(CGFloat)part;
+- (void)play;
 @end
 
 @interface PreviewDelegate : UIResponder <UIApplicationDelegate>
@@ -19,10 +20,24 @@
   if ([page isEqualToString:@"sharp"]) {
     ApplyPreset(2);
   }
+  // The simulator turns its screen off otherwise.
+  application.idleTimerDisabled = YES;
   dispatch_async(dispatch_get_main_queue(), ^{
     // Blocks as in the app.
-    if ([page isEqualToString:@"run"]) {
-      RunLauncher(YES, documents);
+    if ([page isEqualToString:@"run"] || [page isEqualToString:@"play"]) {
+      if ([page isEqualToString:@"play"]) {
+        [NSTimer scheduledTimerWithTimeInterval:1
+                                        repeats:NO
+                                          block:^(NSTimer*) {
+                                            for (UIWindow* window in application.windows) {
+                                              if ([window.rootViewController respondsToSelector:@selector(play)]) {
+                                                [(LauncherController*)window.rootViewController play];
+                                              }
+                                            }
+                                          }];
+      }
+      self.window = RunLauncher(YES, documents);
+      NSLog(@"The game starts");
       return;
     }
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];

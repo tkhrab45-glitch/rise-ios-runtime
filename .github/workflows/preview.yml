@@ -32,7 +32,7 @@ jobs:
           xcrun simctl boot "$id" && xcrun simctl bootstatus "$id"
           xcrun simctl install "$id" Preview.app
           mkdir -p shots
-          for page in run sharp middle end game; do
+          for page in run end game play; do
             xcrun simctl launch --terminate-running-process "$id" org.rise.preview "$page"
             sleep 6
             xcrun simctl io "$id" screenshot "shots/$page.png"
