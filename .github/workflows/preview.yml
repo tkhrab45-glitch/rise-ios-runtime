@@ -25,6 +25,7 @@ jobs:
           plutil -lint Preview.app/Info.plist
           sips -s format png /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns --out Preview.app/badge.png
           printf 'A small picture' > Preview.app/badge.txt
+          cp app/preview/badge.png app/preview/badge.txt Preview.app/
           codesign --force --sign - Preview.app
       - name: Pictures
         run: |
