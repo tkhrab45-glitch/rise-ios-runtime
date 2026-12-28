@@ -333,6 +333,364 @@ index 94d3d88..b36e562 100644
      if (status != KERN_SUCCESS) {
        break;
      }
+diff --git a/src/filesystem/container.cpp b/src/filesystem/container.cpp
+index d3d61fd..1e27c1b 100644
+--- a/src/filesystem/container.cpp
++++ b/src/filesystem/container.cpp
+@@ -16,6 +16,7 @@
+ #include <rex/string/text.h>
+ 
+ #include "container_parse.h"
++#include "filesystem/host_file.h"
+ #include "filesystem/node.h"
+ 
+ namespace rex::filesystem {
+@@ -28,6 +29,33 @@ std::span<const u8> BytesOf(const memory::MappedMemory& map) {
+   return {map.GetData(), map.GetSize()};
+ }
+ 
++bool ReadAll(HostFile& file, u64 offset, std::span<u8> buffer) {
++  while (!buffer.empty()) {
++    const auto count = file.Read(offset, buffer);
++    if (!count || *count == 0) {
++      return false;
++    }
++    offset += *count;
++    buffer = buffer.subspan(*count);
++  }
++  return true;
++}
++
++// The file when it is a disc image, otherwise null.
++std::unique_ptr<HostFile> OpenDisc(const std::filesystem::path& path) {
++  if (platform::IsContentURI(path)) {
++    return nullptr;
++  }
++  const auto stat = HostStat(path);
++  auto file = HostFile::OpenExisting(path, Access::kReadAccess);
++  if (!stat || !file) {
++    return nullptr;
++  }
++  const detail::DiscReader reader{
++      stat->size, [&](u64 offset, std::span<u8> bytes) { return ReadAll(**file, offset, bytes); }};
++  return detail::IsGDFX(reader) ? *std::move(file) : nullptr;
++}
++
+ bool IsPackageMagic(std::span<const u8> bytes) {
+   auto magic = detail::ReadAt<BE<XContentPackageType>>(bytes, 0);
+   if (!magic) {
+@@ -75,6 +103,9 @@ std::pair<std::filesystem::path, std::filesystem::file_status> FindSource(
+ }
+ 
+ Result<ProviderType> DetectProviderType(const std::filesystem::path& path) {
++  if (OpenDisc(path)) {
++    return ProviderType::kDiscImage;
++  }
+   auto map = memory::MappedMemory::Open(path, memory::MappedMemory::Mode::kRead);
+   if (!map) {
+     return Err<ProviderType>(BuildError(FileSystemError::kNotFound,
+@@ -84,9 +115,6 @@ Result<ProviderType> DetectProviderType(const std::filesystem::path& path) {
+   if (IsPackageMagic(bytes)) {
+     return ProviderType::kSTFS;
+   }
+-  if (detail::IsGDFX(bytes)) {
+-    return ProviderType::kDiscImage;
+-  }
+   return Err<ProviderType>(
+       BuildError(FileSystemError::kCorrupt,
+                  std::format("'{}' is not an STFS, SVOD or GDFX image", string::PathToUTF8(path))));
+@@ -109,6 +137,20 @@ Result<Container> Container::Open(const std::filesystem::path& path) {
+     }
+     file = *found;
+   }
++  if (auto disc = OpenDisc(file)) {
++    const auto stat = HostStat(file);
++    Container container;
++    container.path_ = file;
++    container.nodes_.emplace_back().info.attributes = FileAttributes::kDirectory;
++    container.type_ = ContainerType::kGDFX;
++    container.total_size_ = stat ? stat->size : 0;
++    const detail::DiscReader reader{
++        container.total_size_,
++        [&](u64 offset, std::span<u8> bytes) { return ReadAll(*disc, offset, bytes); }};
++    REX_TRY_VOID(detail::ParseGDFX(reader, container.nodes_));
++    container.disc_ = std::move(disc);
++    return container;
++  }
+   auto map = memory::MappedMemory::Open(file, memory::MappedMemory::Mode::kRead);
+   if (!map) {
+     return Err<Container>(BuildError(FileSystemError::kNotFound,
+@@ -184,11 +226,6 @@ Result<Container> Container::Open(const std::filesystem::path& path) {
+           FileSystemError::kCorrupt,
+           std::format("volume type {} is not STFS or SVOD", std::to_underlying(volume_type))));
+     }
+-  } else if (detail::IsGDFX(bytes)) {
+-    container.type_ = ContainerType::kGDFX;
+-    container.total_size_ = map->GetSize();
+-    container.files_.push_back(std::move(map));
+-    REX_TRY_VOID(detail::ParseGDFX(BytesOf(*container.files_[0]), container.nodes_));
+   } else {
+     return Err<Container>(BuildError(
+         FileSystemError::kCorrupt,
+@@ -255,8 +292,19 @@ Result<size_t> Container::Read(const ContainerNode& node, u64 offset, std::span<
+     }
+     const u64 skip = offset > source ? offset - source : 0;
+     const u64 length = std::min(extent.length - skip, remaining);
+-    const std::span<const u8> file = BytesOf(*files_[extent.file]);
+     const u64 start = extent.offset + skip;
++    if (disc_) {
++      if (start > total_size_ || total_size_ - start < length ||
++          !ReadAll(*disc_, start, buffer.subspan(copied, length))) {
++        return Err<size_t>(BuildError(
++            FileSystemError::kIO, std::format("the disc image ends inside '{}'", node.info.name)));
++      }
++      copied += length;
++      remaining -= length;
++      source += extent.length;
++      continue;
++    }
++    const std::span<const u8> file = BytesOf(*files_[extent.file]);
+     if (!detail::IsInBounds(file, start, length)) {
+       REXFS_WARN("container read of '{}' stops at the end of the data file", node.info.name);
+       break;
+@@ -270,7 +318,7 @@ Result<size_t> Container::Read(const ContainerNode& node, u64 offset, std::span<
+ }
+ 
+ std::span<const u8> Container::View(const ContainerNode& node) const {
+-  if (node.extents.size() != 1 || node.extents.front().length < node.info.size) {
++  if (disc_ || node.extents.size() != 1 || node.extents.front().length < node.info.size) {
+     return {};
+   }
+   const ContainerExtent& extent = node.extents.front();
+diff --git a/src/filesystem/container.h b/src/filesystem/container.h
+index 3b7680b..f4b5fe8 100644
+--- a/src/filesystem/container.h
++++ b/src/filesystem/container.h
+@@ -31,6 +31,8 @@ class MappedMemory;
+ 
+ namespace rex::filesystem {
+ 
++class HostFile;
++
+ /**
+  * Reads the package header from the first bytes of a package.
+  *
+@@ -100,6 +102,8 @@ class Container final : public IContainerImage, public MoveOnly {
+   std::filesystem::path path_;
+   std::unique_ptr<XContentPackageHeader> header_;
+   std::vector<std::unique_ptr<memory::MappedMemory>> files_;
++  // A disc image is read, not mapped. files_ is empty then.
++  std::unique_ptr<HostFile> disc_;
+   std::vector<ContainerNode> nodes_;
+   u64 total_size_ = 0;
+ };
+diff --git a/src/filesystem/container_parse.h b/src/filesystem/container_parse.h
+index 52e9deb..32ed1f6 100644
+--- a/src/filesystem/container_parse.h
++++ b/src/filesystem/container_parse.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <cstring>
++#include <functional>
+ #include <optional>
+ #include <span>
+ #include <string>
+@@ -71,8 +72,18 @@ inline rex::Error Corrupt(std::string message) {
+                                      std::span<const std::span<const u8>> files,
+                                      std::vector<ContainerNode>& nodes);
+ 
++/**
++ * A disc image read in parts. It is larger than the address space iOS gives an app without an
++ * entitlement, so it is never mapped as a whole.
++ */
++struct DiscReader {
++  u64 size = 0; /**< Bytes in the image. */
++  /** Fills the span from an offset. False when the bytes are not there. */
++  std::function<bool(u64, std::span<u8>)> read;
++};
++
+ /** Reports whether an image holds the GDFX magic at one of the candidate offsets. */
+-bool IsGDFX(std::span<const u8> image);
++bool IsGDFX(const DiscReader& image);
+ 
+ /**
+  * Parses a GDFX disc image into nodes. nodes holds the root on entry.
+@@ -80,6 +91,6 @@ bool IsGDFX(std::span<const u8> image);
+  * @param nodes The node list to fill.
+  * @return kCorrupt when the magic is missing or an entry is out of range.
+  */
+-[[nodiscard]] Result<void> ParseGDFX(std::span<const u8> image, std::vector<ContainerNode>& nodes);
++[[nodiscard]] Result<void> ParseGDFX(const DiscReader& image, std::vector<ContainerNode>& nodes);
+ 
+ }  // namespace rex::filesystem::detail
+diff --git a/src/filesystem/gdfx.cpp b/src/filesystem/gdfx.cpp
+index 6d8bed6..89d96d3 100644
+--- a/src/filesystem/gdfx.cpp
++++ b/src/filesystem/gdfx.cpp
+@@ -12,9 +12,11 @@
+ 
+ #include "container_parse.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstring>
+ #include <format>
++#include <map>
+ #include <set>
+ #include <string>
+ #include <string_view>
+@@ -40,12 +42,17 @@ constexpr std::string_view kMagic = "MICROSOFT*XBOX*MEDIA";
+ 
+ constexpr u64 kUnixEpochTicks = 10000 * 11644473600000LL;
+ 
+-bool MagicAt(std::span<const u8> image, u64 offset) {
+-  return IsInBounds(image, offset, kMagic.size()) &&
+-         std::memcmp(image.data() + offset, kMagic.data(), kMagic.size()) == 0;
++bool IsInImage(const DiscReader& image, u64 offset, u64 length) {
++  return offset <= image.size && image.size - offset >= length;
+ }
+ 
+-std::optional<u64> FindGameOffset(std::span<const u8> image) {
++bool MagicAt(const DiscReader& image, u64 offset) {
++  std::array<u8, kMagic.size()> bytes;
++  return IsInImage(image, offset, bytes.size()) && image.read(offset, bytes) &&
++         std::memcmp(bytes.data(), kMagic.data(), kMagic.size()) == 0;
++}
++
++std::optional<u64> FindGameOffset(const DiscReader& image) {
+   for (const u64 offset : kGameOffsets) {
+     if (MagicAt(image, offset + (kMagicSector * kSectorSize))) {
+       return offset;
+@@ -68,10 +75,11 @@ struct Visit {
+ 
+ class GDFXReader {
+  public:
+-  GDFXReader(std::span<const u8> image, u64 game_offset)
+-      : image_(image), game_offset_(game_offset) {}
++  GDFXReader(const DiscReader& image, u64 game_offset) : image_(image), game_offset_(game_offset) {}
+ 
+-  [[nodiscard]] Result<void> Walk(u64 root_table, std::vector<ContainerNode>& nodes) {
++  [[nodiscard]] Result<void> Walk(u64 root_table, u64 root_size,
++                                  std::vector<ContainerNode>& nodes) {
++    lengths_[root_table] = root_size;
+     std::vector<Visit> stack;
+     stack.push_back({.table = root_table});
+     while (!stack.empty()) {
+@@ -87,17 +95,37 @@ class GDFXReader {
+   }
+ 
+  private:
++  // The table with its last entry whole, however long the listed size makes it.
++  [[nodiscard]] Result<std::span<const u8>> Table(u64 offset) {
++    if (const auto found = tables_.find(offset); found != tables_.end()) {
++      return std::span<const u8>(found->second);
++    }
++    const u64 length = lengths_[offset];
++    if (length > kMaxRootSize || offset > image_.size) {
++      return Err<std::span<const u8>>(
++          Corrupt(std::format("GDFX table at {:#x} is outside the image", offset)));
++    }
++    std::vector<u8> bytes(static_cast<size_t>(
++        std::min(RoundUpNonZero(length, kSectorSize), image_.size - offset)));
++    if (!image_.read(offset, bytes)) {
++      return Err<std::span<const u8>>(
++          Corrupt(std::format("GDFX table at {:#x} cannot be read", offset)));
++    }
++    return std::span<const u8>(tables_.emplace(offset, std::move(bytes)).first->second);
++  }
++
+   [[nodiscard]] Result<void> Expand(const Visit& visit, std::vector<Visit>& stack) {
+     if (!visited_.insert({visit.table, visit.ordinal}).second) {
+       return Err(Corrupt(
+           std::format("GDFX entry {} of the table at {:#x} repeats", visit.ordinal, visit.table)));
+     }
+     const u64 entry_offset = static_cast<u64>(visit.ordinal) * 4;
+-    if (!IsInBounds(image_, visit.table + entry_offset, kEntryHeaderSize)) {
++    REX_TRY(const std::span<const u8> table, Table(visit.table));
++    if (!IsInBounds(table, entry_offset, kEntryHeaderSize)) {
+       return Err(Corrupt(std::format("GDFX entry {} of the table at {:#x} is outside the image",
+                                      visit.ordinal, visit.table)));
+     }
+-    const u8* p = image_.data() + visit.table + entry_offset;
++    const u8* p = table.data() + entry_offset;
+     u16 node_l = 0;
+     u16 node_r = 0;
+     Visit entry{
+@@ -108,7 +136,7 @@ class GDFXReader {
+     std::memcpy(&entry.length, p + 8, sizeof(entry.length));
+     entry.attributes = p[12];
+     const u8 name_length = p[13];
+-    if (!IsInBounds(image_, visit.table + entry_offset + kEntryHeaderSize, name_length)) {
++    if (!IsInBounds(table, entry_offset + kEntryHeaderSize, name_length)) {
+       return Err(Corrupt(std::format("GDFX name of entry {} is outside the image", visit.ordinal)));
+     }
+     entry.name.assign(reinterpret_cast<const char*>(p + kEntryHeaderSize), name_length);
+@@ -122,7 +150,7 @@ class GDFXReader {
+     return Ok();
+   }
+ 
+-  void Emit(Visit visit, std::vector<ContainerNode>& nodes, std::vector<Visit>& stack) const {
++  void Emit(Visit visit, std::vector<ContainerNode>& nodes, std::vector<Visit>& stack) {
+     ContainerNode node;
+     node.info.name = std::move(visit.name);
+     node.parent = visit.parent;
+@@ -143,42 +171,47 @@ class GDFXReader {
+     nodes.push_back(std::move(node));
+     nodes[visit.parent].children.push_back(index);
+     if (directory && visit.length) {
++      lengths_[data_offset] = visit.length;
+       stack.push_back({.table = data_offset, .parent = index});
+     }
+   }
+ 
+-  std::span<const u8> image_;
++  const DiscReader& image_;
+   u64 game_offset_ = 0;
+   std::set<std::pair<u64, u32>> visited_;
++  std::map<u64, u64> lengths_;
++  std::map<u64, std::vector<u8>> tables_;
+ };
+ 
+ }  // namespace
+ 
+-bool IsGDFX(std::span<const u8> image) {
++bool IsGDFX(const DiscReader& image) {
+   return FindGameOffset(image).has_value();
+ }
+ 
+-[[nodiscard]] Result<void> ParseGDFX(std::span<const u8> image, std::vector<ContainerNode>& nodes) {
++[[nodiscard]] Result<void> ParseGDFX(const DiscReader& image, std::vector<ContainerNode>& nodes) {
+   auto game_offset = FindGameOffset(image);
+   if (!game_offset) {
+     return Err(Corrupt("GDFX magic not found"));
+   }
+   const u64 volume = *game_offset + (kMagicSector * kSectorSize);
+-  auto root_sector = ReadAt<u32>(image, volume + 20);
+-  auto root_size = ReadAt<u32>(image, volume + 24);
+-  if (!root_sector || !root_size) {
++  std::array<u8, 28> descriptor{};
++  const bool whole = IsInImage(image, volume, descriptor.size()) && image.read(volume, descriptor);
++  auto root_sector = ReadAt<u32>(descriptor, 20);
++  auto root_size = ReadAt<u32>(descriptor, 24);
++  if (!whole || !root_sector || !root_size) {
+     return Err(Corrupt("GDFX volume descriptor is outside the image"));
+   }
+   if (*root_size < kMinRootSize || *root_size > kMaxRootSize) {
+     return Err(Corrupt(std::format("GDFX root table size {} is out of range", *root_size)));
+   }
+   const u64 root_offset = *game_offset + (static_cast<u64>(*root_sector) * kSectorSize);
+-  if (!IsInBounds(image, root_offset, *root_size)) {
++  if (!IsInImage(image, root_offset, *root_size)) {
+     return Err(Corrupt("GDFX root table is outside the image"));
+   }
+   nodes.front().info.attributes = FileAttributes::kDirectory;
+   GDFXReader reader(image, *game_offset);
+-  return reader.Walk(root_offset, nodes);
++  return reader.Walk(root_offset, *root_size, nodes);
+ }
+ 
+ }  // namespace rex::filesystem::detail
 diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
 index b888b85..b13f35e 100644
 --- a/src/gpu/xenos/CMakeLists.txt

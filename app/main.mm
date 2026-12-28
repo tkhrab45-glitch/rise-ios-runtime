@@ -21,6 +21,7 @@
 #include <rex/settings_registry.h>
 #include <rex/ui/ui_system.h>
 
+#include "game_source.h"
 #import "launcher.h"
 #import "settings_panel.h"
 #import "touch_controls.h"
@@ -187,8 +188,6 @@ int main(int argc, char** argv) {
         [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
                                              inDomains:NSUserDomainMask]
             .firstObject.fileSystemRepresentation;
-    const std::string game = documents + "/rottr-game";
-
     // The game's library reads this one itself while the game goes on.
     [NSUserDefaults.standardUserDefaults registerDefaults:@{@"auto_scene" : @1}];
 
@@ -196,11 +195,14 @@ int main(int argc, char** argv) {
     if (LoadPlayerSettings().show_launcher) {
       launcher = RunLauncher(HasMetalDriver(), @(documents.c_str()));
     }
+    // After the page, so that a file copied while it was open counts.
+    const GameSource source = FindGame(documents);
+    NSLog(@"Game files: %s, state %d", source.path.c_str(), static_cast<int>(source.state));
     const PlayerSettings player = LoadPlayerSettings();
     const bool use_metal = HasMetalDriver() && !player.vulkan;
     std::vector<std::string> settings{
         "--app.root=" + documents,
-        "--title.game_root=" + game,
+        "--title.game_root=" + source.path,
         "--hid.shared_pads=true",
         "--kernel.headless=true",
         use_metal ? "--gpu.driver=metal" : "--gpu.driver=vulkan",
@@ -319,12 +321,11 @@ int main(int argc, char** argv) {
             stringWithFormat:@"Runtime started.\nGraphics: %s\n\nThis app has no game in it.\nTry "
                              @"the buttons and sticks.",
                              app.GetGraphics().GetDriverName().c_str()];
-      } else if ([NSFileManager.defaultManager
-                     fileExistsAtPath:@((game + "/default.xex").c_str())]) {
+      } else if (source.state == GameState::kReady) {
         running = static_cast<bool>(app.LaunchTitle());
       } else {
-        controls.message = @"No game files.\nCopy the folder rottr-game into this app's folder in "
-                           @"the Files app, then open the app again.";
+        controls.message = @"No game files, or the copy is not complete.\nCopy Rom.img into this "
+                           @"app's folder, then open the app again.";
       }
 
       __block int mode = 0;

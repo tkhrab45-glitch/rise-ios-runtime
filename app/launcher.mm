@@ -1,5 +1,6 @@
 #import "launcher.h"
 
+#include "game_source.h"
 #import "settings_panel.h"
 
 #include <initializer_list>
@@ -266,10 +267,23 @@ UIImage* DrawIcon(CGFloat side) {
     heat = [heat stringByAppendingString:@"\nโหมดประหยัดพลังงานเปิดอยู่ เกมจะช้าลง"];
     color = AccentColor();
   }
-  if (![NSFileManager.defaultManager
-          fileExistsAtPath:[self.documents stringByAppendingPathComponent:@"rottr-game/default.xex"]]) {
-    heat = @"ไม่พบไฟล์เกม\nคัดลอกโฟลเดอร์ rottr-game มาไว้ในโฟลเดอร์ของแอปนี้";
+  const GameSource game = FindGame(self.documents.fileSystemRepresentation);
+  if (game.state != GameState::kReady) {
     color = AccentColor();
+    NSString* name = @(game.path.c_str()).lastPathComponent;
+    switch (game.state) {
+      case GameState::kIncomplete:
+        heat = [name stringByAppendingString:@" ยังไม่ครบ\nรอคัดลอกให้เสร็จ หรือคัดลอกใหม่"];
+        break;
+      case GameState::kNotADisc:
+        heat = [name stringByAppendingString:@" ไม่ใช่แผ่นเกม Xbox 360 ที่อ่านได้"];
+        break;
+      default:
+        heat = @"ไม่พบไฟล์เกม\nคัดลอก Rom.img มาไว้ในโฟลเดอร์ของแอปนี้";
+        break;
+    }
+  } else if (game.image) {
+    heat = [heat stringByAppendingFormat:@"\nไฟล์เกม: %@", @(game.path.c_str()).lastPathComponent];
   }
   _state.text = heat;
   _state.textColor = color;
