@@ -277,6 +277,18 @@ int main(int argc, char** argv) {
         break;
     }
     setenv("RISE_SCENE_SIZE", scene, 1);
+    // Writing a log file is off by default so it does not use space over time. The budget caps it
+    // when the player turns it on to catch a problem.
+    const bool write_log = Setting(@"log_file") != 0;
+    settings.push_back(std::string("--log.file=") + (write_log ? "true" : "false"));
+    settings.push_back("--log.folder_budget=20000000");
+    if (!write_log) {
+      NSString* logs = @((documents + "/logs").c_str());
+      for (NSString* name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:logs error:nil]) {
+        [NSFileManager.defaultManager removeItemAtPath:[logs stringByAppendingPathComponent:name]
+                                                 error:nil];
+      }
+    }
     // SDL lowers other apps while it plays when nothing is asked for.
     if (const int session = static_cast<int>(Setting(@"audio_session"))) {
       SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, session == 1 ? "playback" : "ambient");
