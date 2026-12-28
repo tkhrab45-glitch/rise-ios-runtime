@@ -60,7 +60,7 @@
 
 - (void)viewDidLoad {
   [super viewDidLoad];
-  _backdrop = [[Backdrop alloc] initWithShade:0.55];
+  _backdrop = [[Backdrop alloc] initWithShade:0.62];
   [self.view addSubview:_backdrop];
 
   _icon = [[UIImageView alloc] initWithImage:CoverImage()];

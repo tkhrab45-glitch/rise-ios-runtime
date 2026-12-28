@@ -195,7 +195,7 @@ void Save(NSString* key, float value) {
 // The value beside a slider, in percent. Those that go below zero have a sign.
 NSString* Percent(const Row& row, float value) {
   const long percent = lround(value * 100);
-  return row.low < 0 ? [NSString stringWithFormat:@"%+ld%%", percent]
+  return row.low < 0 && percent ? [NSString stringWithFormat:@"%+ld%%", percent]
                      : [NSString stringWithFormat:@"%ld%%", percent];
 }
 
@@ -527,6 +527,9 @@ BOOL ShareSaves(NSString* documents, UIView* from) {
     case Kind::kSwitch: {
       UISwitch* toggle = [UISwitch new];
       toggle.onTintColor = [UIColor colorWithRed:0.24 green:0.62 blue:0.83 alpha:1];
+      // The track of one that is off can't be seen on the dark otherwise.
+      toggle.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+      toggle.layer.cornerRadius = toggle.intrinsicContentSize.height / 2;
       return toggle;
     }
     case Kind::kSlider: {

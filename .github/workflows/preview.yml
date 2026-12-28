@@ -34,7 +34,7 @@ jobs:
           mkdir -p shots
           for page in run 0e 1 1e 2 3 3e 4 5 5e 6 game play; do
             xcrun simctl launch --terminate-running-process "$id" org.rise.preview "$page"
-            sleep 6
+            sleep 8
             xcrun simctl io "$id" screenshot "shots/$page.png"
           done
       - name: Draft release
