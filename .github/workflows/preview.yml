@@ -2,7 +2,7 @@ name: Settings pages
 
 on:
   push:
-    paths: ["app/launcher.*", "app/settings_panel.*", "app/preview/**", ".github/workflows/preview.yml"]
+    paths: ["app/launcher.*", "app/settings_panel.*", "app/theme.*", "app/preview/**", ".github/workflows/preview.yml"]
   workflow_dispatch:
 
 permissions:
@@ -18,8 +18,8 @@ jobs:
         run: |
           mkdir -p Preview.app
           xcrun -sdk iphonesimulator clang++ -std=gnu++20 -fobjc-arc -target arm64-apple-ios18.0-simulator \
-            app/launcher.mm app/settings_panel.mm app/preview/main.mm -o Preview.app/rise \
-            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics
+            app/launcher.mm app/settings_panel.mm app/theme.mm app/preview/main.mm -o Preview.app/rise \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework CoreImage
           sed -e 's/${MACOSX_BUNDLE_EXECUTABLE_NAME}/rise/' -e 's/${MACOSX_BUNDLE_GUI_IDENTIFIER}/org.rise.preview/' \
             -e 's/${CMAKE_OSX_DEPLOYMENT_TARGET}/18.0/' -e 's/iPhoneOS/iPhoneSimulator/' app/Info.plist.in > Preview.app/Info.plist
           plutil -lint Preview.app/Info.plist
@@ -32,7 +32,7 @@ jobs:
           xcrun simctl boot "$id" && xcrun simctl bootstatus "$id"
           xcrun simctl install "$id" Preview.app
           mkdir -p shots
-          for page in run end game play; do
+          for page in run 0e 1 1e 2 3 3e 4 5 5e 6 game play; do
             xcrun simctl launch --terminate-running-process "$id" org.rise.preview "$page"
             sleep 6
             xcrun simctl io "$id" screenshot "shots/$page.png"

@@ -3,51 +3,6 @@
 #include "game_source.h"
 #import "settings_panel.h"
 
-#include <initializer_list>
-
-namespace {
-
-UIColor* Color(int rgb, CGFloat alpha) {
-  return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0
-                         green:((rgb >> 8) & 255) / 255.0
-                          blue:(rgb & 255) / 255.0
-                         alpha:alpha];
-}
-
-// A mountain under the northern lights.
-UIImage* DrawIcon(CGFloat side) {
-  UIGraphicsImageRenderer* renderer =
-      [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
-  return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
-    CGContextRef draw = context.CGContext;
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    NSArray* sky = @[
-      (id)Color(0x0B1A2E, 1).CGColor, (id)Color(0x1F5068, 1).CGColor, (id)Color(0xF2AE55, 1).CGColor
-    ];
-    const CGFloat places[] = {0, 0.55, 1};
-    CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)sky, places);
-    CGContextDrawLinearGradient(draw, gradient, CGPointZero, CGPointMake(0, side), 0);
-    CGGradientRelease(gradient);
-    CGColorSpaceRelease(space);
-    const auto shape = [&](std::initializer_list<CGPoint> points, UIColor* color) {
-      UIBezierPath* path = [UIBezierPath bezierPath];
-      for (const CGPoint& point : points) {
-        const CGPoint at = CGPointMake(point.x * side, point.y * side);
-        path.empty ? [path moveToPoint:at] : [path addLineToPoint:at];
-      }
-      [path closePath];
-      [color setFill];
-      [path fill];
-    };
-    shape({{-0.1, 1}, {0.2, 0.52}, {0.42, 0.8}, {0.5, 1}}, Color(0x2A5870, 1));
-    shape({{0.12, 1}, {0.56, 0.24}, {1.1, 1}}, Color(0x16324A, 1));
-    shape({{0.56, 0.24}, {0.40, 0.515}, {0.48, 0.47}, {0.54, 0.56}, {0.62, 0.46}, {0.72, 0.54}},
-          Color(0xE8F3F8, 1));
-  }];
-}
-
-}  // namespace
-
 @interface LauncherController : UIViewController
 @property(nonatomic) BOOL metal;
 @property(nonatomic, copy) NSString* documents;
@@ -55,13 +10,13 @@ UIImage* DrawIcon(CGFloat side) {
 @end
 
 @implementation LauncherController {
-  CAGradientLayer* _sky;
+  Backdrop* _backdrop;
   UIImageView* _icon;
   UIStackView* _titles;
   UILabel* _state;
   UIButton* _play;
   UIButton* _log;
-  UIButton* _reset;
+  UIButton* _save;
   NSMutableArray<UIButton*>* _presets;
   UIView* _box;
   UIScrollView* _scroll;
@@ -105,23 +60,15 @@ UIImage* DrawIcon(CGFloat side) {
 
 - (void)viewDidLoad {
   [super viewDidLoad];
-  _sky = [CAGradientLayer layer];
-  _sky.colors = @[
-    (id)Color(0x07111E, 1).CGColor, (id)Color(0x12324A, 1).CGColor, (id)Color(0x2B2A3A, 1).CGColor
-  ];
-  _sky.startPoint = CGPointMake(0, 0);
-  _sky.endPoint = CGPointMake(1, 1);
-  [self.view.layer addSublayer:_sky];
+  _backdrop = [[Backdrop alloc] initWithShade:0.55];
+  [self.view addSubview:_backdrop];
 
-  // A cover of the player's own, from the app's folder in the Files app.
-  UIImage* cover = nil;
-  for (NSString* name in @[ @"cover.png", @"cover.jpg", @"cover.jpeg" ]) {
-    cover = cover ?: [UIImage imageWithContentsOfFile:[self.documents stringByAppendingPathComponent:name]];
-  }
-  _icon = [[UIImageView alloc] initWithImage:cover ?: DrawIcon(84)];
+  _icon = [[UIImageView alloc] initWithImage:CoverImage()];
   _icon.contentMode = UIViewContentModeScaleAspectFill;
   _icon.clipsToBounds = YES;
   _icon.layer.cornerRadius = 18;
+  _icon.layer.borderWidth = 1;
+  _icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
   [self.view addSubview:_icon];
 
   // A private copy of the app can name who made it.
@@ -135,7 +82,7 @@ UIImage* DrawIcon(CGFloat side) {
                                   objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
                                   ?: @""];
   _titles = [[UIStackView alloc] initWithArrangedSubviews:@[
-    [self label:@"Rise of the Tomb Raider" font:[UIFont boldSystemFontOfSize:23] alpha:1],
+    [self label:@"Rise of the Tomb Raider" font:[UIFont boldSystemFontOfSize:20] alpha:1],
     [self label:credit.length ? [NSString stringWithFormat:@"%@ by %@", version, credit] : version
            font:[UIFont systemFontOfSize:13]
           alpha:0.65],
@@ -150,9 +97,9 @@ UIImage* DrawIcon(CGFloat side) {
 
   _play = [self button:@"เล่น" size:20 action:@selector(play)];
   _play.backgroundColor = AccentColor();
-  [_play setTitleColor:[UIColor colorWithWhite:0.06 alpha:1] forState:UIControlStateNormal];
+  [_play setTitleColor:InkColor() forState:UIControlStateNormal];
+  _save = [self button:@"สำรองเซฟ" size:14 action:@selector(save:)];
   _log = [self button:@"ส่งไฟล์ log" size:14 action:@selector(share:)];
-  _reset = [self button:@"คืนค่าเดิม" size:14 action:@selector(reset)];
 
   _presets = [NSMutableArray array];
   if (self.metal) {
@@ -165,7 +112,9 @@ UIImage* DrawIcon(CGFloat side) {
   }
 
   _box = [UIView new];
-  _box.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+  _box.backgroundColor = [InkColor() colorWithAlphaComponent:0.42];
+  _box.layer.borderWidth = 1;
+  _box.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
   _box.layer.cornerRadius = 18;
   _box.clipsToBounds = YES;
   [self.view addSubview:_box];
@@ -174,10 +123,14 @@ UIImage* DrawIcon(CGFloat side) {
   [_box addSubview:_scroll];
   _list = [[SettingsList alloc] initWithMetal:self.metal inGame:NO];
   [_scroll addSubview:_list];
+  [self.view addSubview:_list.pageBar];
 
   __weak LauncherController* weakSelf = self;
   _list.chosen = ^(BOOL) {
     [weakSelf markPreset];
+  };
+  _list.turned = ^{
+    [weakSelf turned];
   };
   [self markPreset];
   [self showState];
@@ -196,14 +149,15 @@ UIImage* DrawIcon(CGFloat side) {
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
   const CGRect bounds = self.view.bounds;
-  _sky.frame = bounds;
+  _backdrop.frame = bounds;
   CGRect area = UIEdgeInsetsInsetRect(bounds, self.view.safeAreaInsets);
   area = CGRectMake(area.origin.x + 8, 16, area.size.width - 16, bounds.size.height - 36);
   const CGFloat left = MIN(236, area.size.width * 0.32);
   const CGFloat x = area.origin.x;
   const CGFloat bottom = CGRectGetMaxY(area);
 
-  _icon.frame = CGRectMake(x, area.origin.y, 84, 84);
+  const CGFloat side = MAX(84, MIN(132, area.size.height * 0.32));
+  _icon.frame = CGRectMake(x, area.origin.y, side, side);
   _titles.frame = CGRectMake(
       x, CGRectGetMaxY(_icon.frame) + 10, left,
       [_titles systemLayoutSizeFittingSize:CGSizeMake(left, 0)
@@ -211,8 +165,8 @@ UIImage* DrawIcon(CGFloat side) {
                    verticalFittingPriority:UILayoutPriorityFittingSizeLevel]
           .height);
   const CGFloat half = (left - 8) / 2;
-  _log.frame = CGRectMake(x, bottom - 42, half, 42);
-  _reset.frame = CGRectMake(x + half + 8, bottom - 42, half, 42);
+  _save.frame = CGRectMake(x, bottom - 42, half, 42);
+  _log.frame = CGRectMake(x + half + 8, bottom - 42, half, 42);
   _play.frame = CGRectMake(x, bottom - 42 - 10 - 54, left, 54);
   const CGFloat text = CGRectGetMaxY(_titles.frame) + 8;
   _state.frame = CGRectMake(x, text, left, MAX(0, CGRectGetMinY(_play.frame) - 8 - text));
@@ -225,8 +179,10 @@ UIImage* DrawIcon(CGFloat side) {
     for (UIButton* button in _presets) {
       button.frame = CGRectMake(right + button.tag * (each + 8), top, each, 42);
     }
-    top += 52;
+    top += 50;
   }
+  _list.pageBar.frame = CGRectMake(right, top, width, 36);
+  top += 44;
   _box.frame = CGRectMake(right, top, width, bottom - top);
   _scroll.frame = _box.bounds;
   const CGFloat inner = width - 32;
@@ -295,14 +251,19 @@ UIImage* DrawIcon(CGFloat side) {
   [self markPreset];
 }
 
-- (void)reset {
-  ResetPlayerSettings();
-  [_list reload];
-  [self markPreset];
+- (void)turned {
+  _scroll.contentOffset = CGPointZero;
+  [self.view setNeedsLayout];
+}
+
+- (void)save:(UIView*)sender {
+  if (!ShareSaves(self.documents, sender)) {
+    [_save setTitle:@"ยังไม่มีเซฟ" forState:UIControlStateNormal];
+  }
 }
 
 - (void)share:(UIView*)sender {
-  if (!ShareNewestLog([self.documents stringByAppendingPathComponent:@"logs"], sender)) {
+  if (!ShareNewestLog(self.documents, sender)) {
     [_log setTitle:@"ยังไม่มี log" forState:UIControlStateNormal];
   }
 }
@@ -318,6 +279,11 @@ UIImage* DrawIcon(CGFloat side) {
 }
 
 // For the pictures of the page in the tests.
+- (void)showPage:(NSInteger)page {
+  [_list showPage:page];
+  [self turned];
+}
+
 - (void)scrollTo:(CGFloat)part {
   [self.view layoutIfNeeded];
   _scroll.contentOffset =

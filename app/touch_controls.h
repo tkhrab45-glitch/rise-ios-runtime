@@ -11,7 +11,10 @@
 // Called on a tap on the gear.
 @property(nonatomic, copy) void (^gearTapped)(void);
 @property(nonatomic) BOOL showsStatus;
-- (void)showControls:(BOOL)show opacity:(CGFloat)opacity size:(CGFloat)size;
+// Takes over the player's choices, at the start and after each change.
+- (void)loadSettings;
+// Lets the player move the buttons.
+- (void)arrange;
 // A longer text in the middle of the screen, nil to hide it.
 @property(nonatomic, copy) NSString* message;
 @end

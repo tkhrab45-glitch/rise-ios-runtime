@@ -4,6 +4,7 @@
 
 @interface LauncherController : UIViewController
 - (void)scrollTo:(CGFloat)part;
+- (void)showPage:(NSInteger)page;
 - (void)play;
 @end
 
@@ -44,6 +45,13 @@
     LauncherController* launcher = (LauncherController*)MakeLauncher(YES, documents, nil);
     self.window.rootViewController = launcher;
     [self.window makeKeyAndVisible];
+    // "3" is the fourth page, "3e" its end.
+    if (isdigit([page characterAtIndex:0])) {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [launcher showPage:page.integerValue];
+        [launcher scrollTo:[page hasSuffix:@"e"] ? 1 : 0];
+      });
+    }
     if ([page isEqualToString:@"middle"] || [page isEqualToString:@"end"]) {
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         [launcher scrollTo:[page isEqualToString:@"end"] ? 1 : 0.55];
@@ -52,6 +60,7 @@
     if ([page isEqualToString:@"game"]) {
       SettingsPanel* panel = [[SettingsPanel alloc] initWithFrame:self.window.bounds metal:YES];
       [self.window addSubview:panel];
+      [panel showPage:2];
     }
   });
   return YES;

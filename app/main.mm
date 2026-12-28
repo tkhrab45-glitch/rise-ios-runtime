@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -68,6 +69,7 @@ struct MetalDriver {
   void (*set_sync)(bool, bool) = nullptr;
   void (*set_late)(bool) = nullptr;
   void (*set_picture)(int, int, int, int, int, float) = nullptr;
+  void (*set_finish)(const float*, int) = nullptr;
 };
 MetalDriver g_metal;
 
@@ -100,6 +102,7 @@ void FindMetalDriver() {
   find(g_metal.set_sync, "RexMetalSetSync");
   find(g_metal.set_picture, "RexMetalSetPicture");
   find(g_metal.set_late, "RexMetalSetLateConstants");
+  find(g_metal.set_finish, "RexMetalSetFinish");
 }
 
 class RiseApp final : public rex::app::TitleApp {
@@ -180,6 +183,20 @@ NSString* Heat() {
   return @"";
 }
 
+NSString* HeatInThai() {
+  switch (NSProcessInfo.processInfo.thermalState) {
+    case NSProcessInfoThermalStateNominal:
+      return @"เย็น";
+    case NSProcessInfoThermalStateFair:
+      return @"อุ่น";
+    case NSProcessInfoThermalStateSerious:
+      return @"ร้อน";
+    case NSProcessInfoThermalStateCritical:
+      return @"ร้อนจัด";
+  }
+  return @"";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -192,14 +209,14 @@ int main(int argc, char** argv) {
     [NSUserDefaults.standardUserDefaults registerDefaults:@{@"auto_scene" : @1}];
 
     UIWindow* launcher = nil;
-    if (LoadPlayerSettings().show_launcher) {
+    if (Setting(@"show_launcher") != 0) {
       launcher = RunLauncher(HasMetalDriver(), @(documents.c_str()));
     }
     // After the page, so that a file copied while it was open counts.
     const GameSource source = FindGame(documents);
     NSLog(@"Game files: %s, state %d", source.path.c_str(), static_cast<int>(source.state));
-    const PlayerSettings player = LoadPlayerSettings();
-    const bool use_metal = HasMetalDriver() && !player.vulkan;
+    const bool vulkan = Setting(@"vulkan") != 0;
+    const bool use_metal = HasMetalDriver() && !vulkan;
     std::vector<std::string> settings{
         "--app.root=" + documents,
         "--title.game_root=" + source.path,
@@ -211,16 +228,18 @@ int main(int argc, char** argv) {
         "--gpu.xenos.readback_resolve=fast",
         "--gpu.xenos.readback_resolve_max_kb=8",
         "--gpu.xenos.readback_memexport_fast=false",
-        "--apu.max_queued_frames=8",
+        "--apu.max_queued_frames=" + std::to_string(static_cast<int>(Setting(@"audio_buffer"))),
         "--apu.force_stereo=true",
-        "--apu.gain=" + std::to_string(player.volume),
+        "--apu.gain=" + std::to_string(Setting(@"volume")),
+        "--kernel.user_language=" + std::to_string(static_cast<int>(Setting(@"language"))),
     };
     // The renderer does not stop for what shaders export: the signals that tell the game about it
     // are held until the GPU is done.
     std::string metal_options =
-        std::string("--async_shader_compilation=") + (player.background_shaders ? "true" : "false") +
-        " --precise_interpolation=" + (player.precise_pixels ? "true" : "false") +
-        " --metal_prebuild_stored_pipelines=true "
+        std::string("--async_shader_compilation=") + (Setting(@"background_shaders") != 0 ? "true" : "false") +
+        " --precise_interpolation=" + (Setting(@"precise_pixels") != 0 ? "true" : "false") +
+        " --metal_prebuild_stored_pipelines=" +
+        (Setting(@"prebuild_shaders") != 0 ? "true " : "false ") +
         "--memexport_await_vertex_exports=false --memexport_await_pixel_exports=false";
     // One setting per line, for tests without a new build. "metal:--name=value" is an option of the
     // Metal driver.
@@ -237,12 +256,27 @@ int main(int argc, char** argv) {
       }
     }
     setenv("REX_METAL_OPTIONS", metal_options.c_str(), 1);
-    // Read by the game's library. 1152x640 is a size the game has itself.
-    setenv("RISE_SCENE_SIZE",
-           player.scene_height == 576   ? "1024x576"
-           : player.scene_height == 640 ? "1152x640"
-                                        : "",
-           1);
+    // Read by the game's library, which leaves the game's own size when it is empty.
+    const char* scene = "";
+    switch (static_cast<int>(Setting(@"scene_height"))) {
+      case 448:
+        scene = "800x448";
+        break;
+      case 512:
+        scene = "896x512";
+        break;
+      case 576:
+        scene = "1024x576";
+        break;
+      case 640:
+        scene = "1152x640";
+        break;
+    }
+    setenv("RISE_SCENE_SIZE", scene, 1);
+    // SDL lowers other apps while it plays when nothing is asked for.
+    if (const int session = static_cast<int>(Setting(@"audio_session"))) {
+      SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, session == 1 ? "playback" : "ambient");
+    }
     for (int i = 1; i < argc; ++i) {
       settings.emplace_back(argv[i]);
     }
@@ -275,42 +309,66 @@ int main(int argc, char** argv) {
         [host addSubview:controls];
         host.windowScene.keyWindow.rootViewController.view.multipleTouchEnabled = YES;
       }
-      UIApplication.sharedApplication.idleTimerDisabled = YES;
+      UIDevice.currentDevice.batteryMonitoringEnabled = YES;
 
       const auto apply = [&app, controls, metal] {
-        const PlayerSettings now = LoadPlayerSettings();
-        [controls showControls:now.show_controls opacity:now.opacity size:now.size];
-        controls.showsStatus = now.show_status;
-        (void)rex::GetSettingsRegistry().SetText("apu.gain", std::to_string(now.volume));
-        if (metal && g_metal.set_fill) {
-          g_metal.set_fill(now.fill);
+        [controls loadSettings];
+        controls.showsStatus = Setting(@"status_line") != 0;
+        UIApplication.sharedApplication.idleTimerDisabled = Setting(@"keep_awake") != 0;
+        auto& registry = rex::GetSettingsRegistry();
+        (void)registry.SetText("apu.gain", std::to_string(Setting(@"volume")));
+        (void)registry.SetText("apu.mute", Setting(@"mute") != 0 ? "true" : "false");
+        (void)registry.SetText("hid.vibration", Setting(@"vibration") != 0 ? "true" : "false");
+        (void)registry.SetText("hid.left_stick_deadzone",
+                               std::to_string(Setting(@"left_deadzone")));
+        (void)registry.SetText("hid.right_stick_deadzone",
+                               std::to_string(Setting(@"right_deadzone")));
+        if (!metal) {
+          return;
         }
-        if (metal && g_metal.set_sync) {
-          g_metal.set_sync(false, now.sync == 1);
+        if (g_metal.set_fill) {
+          g_metal.set_fill(Setting(@"fill") != 0);
         }
-        if (metal && g_metal.set_late) {
-          g_metal.set_late(now.sync == 0);
+        const int sync = static_cast<int>(Setting(@"sync"));
+        if (g_metal.set_sync) {
+          g_metal.set_sync(false, sync == 1);
         }
-        if (metal && g_metal.set_picture) {
+        if (g_metal.set_late) {
+          g_metal.set_late(sync == 0);
+        }
+        const int scaler = static_cast<int>(Setting(@"scaler"));
+        if (g_metal.set_picture) {
           const CGSize screen = UIScreen.mainScreen.nativeBounds.size;
+          const int limit = static_cast<int>(Setting(@"frame_limit"));
+          const int height = static_cast<int>(Setting(@"output_height"));
           g_metal.set_picture(
               // The game's library lets the game go up to 60. The driver only slows it down.
-              now.frame_limit == 60 ? 0 : now.frame_limit,
-              now.output_height ? now.output_height
-                                : static_cast<int>(MIN(screen.width, screen.height)),
-              now.scaler, now.antialiasing, now.anisotropic, now.picture_size);
+              limit == 60 ? 0 : limit,
+              height ? height : static_cast<int>(MIN(screen.width, screen.height)), scaler,
+              static_cast<int>(Setting(@"antialiasing")), static_cast<int>(Setting(@"anisotropic")),
+              Setting(@"picture_size"));
+        }
+        if (g_metal.set_finish) {
+          const float finish[] = {
+              Setting(@"sharpness"), Setting(@"saturation"), Setting(@"brightness"),
+              Setting(@"contrast"),  Setting(@"gamma"),      Setting(@"warmth"),
+              Setting(@"vignette"),  Setting(@"grain"),      Setting(@"filter"),
+              scaler == 2 ? 1.0f : 0.0f, Setting(@"dither"),
+          };
+          g_metal.set_finish(finish, static_cast<int>(std::size(finish)));
         }
       };
       apply();
       TouchControls* __weak weak_controls = controls;
-      NSString* const logs = @((documents + "/logs").c_str());
       controls.gearTapped = ^{
         UIView* host = weak_controls.superview;
         SettingsPanel* panel = [[SettingsPanel alloc] initWithFrame:host.bounds
                                                               metal:HasMetalDriver()];
-        panel.logFolder = logs;
         panel.changed = ^{
           apply();
+        };
+        panel.arrange = ^{
+          [weak_controls arrange];
         };
         [host addSubview:panel];
       };
@@ -350,6 +408,17 @@ int main(int argc, char** argv) {
             const double frames =
                 stats.frame_count > last_frame ? stats.frame_count - last_frame : 1;
             last_frame = stats.frame_count;
+            const int line = static_cast<int>(Setting(@"status_line"));
+            if (line < 3) {
+              NSString* text = [NSString stringWithFormat:@"%.0f FPS", stats.fps];
+              if (line == 2) {
+                text = [text stringByAppendingFormat:@"   แบต %.0f%%   %@",
+                                                     UIDevice.currentDevice.batteryLevel * 100,
+                                                     HeatInThai()];
+              }
+              controls.status = text;
+              continue;
+            }
             if (metal) {
               // Per frame: milliseconds the GPU works and milliseconds waited for it.
               const uint64_t busy = g_metal.busy_ns ? g_metal.busy_ns() : 0;
