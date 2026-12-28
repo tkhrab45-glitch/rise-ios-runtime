@@ -142,7 +142,8 @@ assert text.count(own) == 1
 text = text.replace(own, own + '#include "xenia/gpu/metal/metal_pipeline_report.h"\n'
                                '#include "xenia/gpu/metal/metal_command_processor.h"\n'
                                '#include "xenia/gpu/texture_cache.h"\n'
-                               '#include "xenia/ui/ios/gpu_lab/metal_pass_metrics.h"\n')
+                               '#include "xenia/ui/ios/gpu_lab/metal_pass_metrics.h"\n'
+                               '#include "xenia/ui/metal/metal_picture_finish.h"\n')
 # Every 20 seconds, the passes of a frame that take the GPU the longest.
 start = '      xe::InitializeLogging("rexgpu-xenos-metal");\n'
 assert text.count(start) == 1
@@ -211,12 +212,6 @@ swap(" private:\n  void QueuePark() {\n", """ private:
         : g_antialiasing == 1 ? PostEffect::kFxaa
                               : PostEffect::kNone);
     cvars::metal_presenter_use_metalfx = g_scaler == 3;
-    using Config = xe::ui::Presenter::GuestOutputPaintConfig;
-    Config config = presenter->GetGuestOutputPaintConfigFromUIThread();
-    config.SetEffect(g_scaler == 1   ? Config::Effect::kCas
-                     : g_scaler == 2 ? Config::Effect::kFsr
-                                     : Config::Effect::kBilinear);
-    presenter->SetGuestOutputPaintConfigFromUIThread(config);
   }
 
   void QueuePark() {
@@ -246,6 +241,25 @@ extern "C" __attribute__((visibility("default"))) void RexMetalSetLateConstants(
   xe::gpu::pass_flip_waits.store(late, std::memory_order_relaxed);
 }
 
+// How the picture is finished on its way to the screen, in the order of the fields.
+extern "C" __attribute__((visibility("default"))) void RexMetalSetFinish(const float* values,
+                                                                         int count) {
+  if (count != 11) {
+    return;
+  }
+  xe::ui::metal::SetPictureFinish({.sharpness = values[0],
+                                   .saturation = values[1],
+                                   .brightness = values[2],
+                                   .contrast = values[3],
+                                   .gamma = values[4],
+                                   .warmth = values[5],
+                                   .vignette = values[6],
+                                   .grain = values[7],
+                                   .filter = int(values[8]),
+                                   .cubic = values[9] != 0.0f,
+                                   .dither = values[10] != 0.0f});
+}
+
 // UI thread only, before or after the title starts. A limit of 0 is the game's own rate.
 extern "C" __attribute__((visibility("default"))) void RexMetalSetPicture(
     int frame_limit, int height, int scaler, int antialiasing, int anisotropic, float size) {
@@ -266,3 +280,11 @@ place = "  uint32_t GetIdleProcess() const { return 0; }\n"
 assert text.count(place) == 1
 open(shim, "w").write(
     text.replace(place, place + "  uint32_t title_id() const { return gpu_host()->TitleId(); }\n"))
+
+# The presenter comes from the built library otherwise.
+recompile = os.path.join(os.path.dirname(path), "recompile.py")
+text = open(recompile).read()
+place = 'if target == "xenia-ui-metal" and os.path.normpath(source) not in patched:'
+assert text.count(place) == 1
+open(recompile, "w").write(text.replace(
+    place, place[:-1] + ' and not source.endswith("/metal_presenter.mm"):'))

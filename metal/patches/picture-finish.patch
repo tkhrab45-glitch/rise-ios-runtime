@@ -1,0 +1,399 @@
+diff --git a/src/xenia/ui/metal/metal_picture_finish.h b/src/xenia/ui/metal/metal_picture_finish.h
+new file mode 100644
+index 000000000..b1d0a7461
+--- /dev/null
++++ b/src/xenia/ui/metal/metal_picture_finish.h
+@@ -0,0 +1,30 @@
++// How the picture is finished as it goes to the screen: sharpened, colored and filtered in the one
++// pass that enlarges it. Neutral values leave the usual pass alone.
++
++#ifndef XENIA_UI_METAL_METAL_PICTURE_FINISH_H_
++#define XENIA_UI_METAL_METAL_PICTURE_FINISH_H_
++
++namespace xe::ui::metal {
++
++struct PictureFinish {
++  float sharpness = 0.0f;   // 0 to 1
++  float saturation = 1.0f;  // 0 is gray
++  float brightness = 0.0f;  // added
++  float contrast = 1.0f;
++  float gamma = 1.0f;     // above 1 the dark parts are lighter
++  float warmth = 0.0f;    // -1 blue to 1 orange
++  float vignette = 0.0f;  // 0 to 1
++  float grain = 0.0f;     // 0 to 1
++  int filter = 0;         // 1 film, 2 gray, 3 sepia
++  bool cubic = false;     // enlarge with a sharper filter than the bilinear one
++  bool dither = false;
++
++  bool operator==(const PictureFinish&) const = default;
++};
++
++// From any thread, for the pictures shown from then on.
++void SetPictureFinish(const PictureFinish& finish);
++
++}  // namespace xe::ui::metal
++
++#endif  // XENIA_UI_METAL_METAL_PICTURE_FINISH_H_
+diff --git a/src/xenia/ui/metal/metal_picture_finish.metal b/src/xenia/ui/metal/metal_picture_finish.metal
+new file mode 100644
+index 000000000..084288bad
+--- /dev/null
++++ b/src/xenia/ui/metal/metal_picture_finish.metal
+@@ -0,0 +1,111 @@
++#include <metal_stdlib>
++using namespace metal;
++
++struct FinishVertex {
++  float2 offset;
++  float2 size;
++};
++struct Finish {
++  int2 output_offset;
++  float2 output_size_inv;
++  float sharpness;
++  float saturation;
++  float brightness;
++  float contrast;
++  float gamma;
++  float red;
++  float green;
++  float blue;
++  float vignette;
++  float grain;
++  uint filter;
++  uint cubic;
++  uint dither;
++  uint frame;
++};
++
++vertex float4 xe_picture_finish_vs(uint id [[vertex_id]], constant FinishVertex& c [[buffer(0)]]) {
++  return float4(c.offset + float2((uint2(id) >> uint2(0u, 1u)) & 1u) * c.size, 0.0f, 1.0f);
++}
++
++// Catmull-Rom with nine filtered reads.
++static float3 xe_cubic(texture2d<float> picture, sampler s, float2 at) {
++  const float2 size = float2(picture.get_width(), picture.get_height());
++  const float2 position = at * size;
++  const float2 middle = floor(position - 0.5f) + 0.5f;
++  const float2 f = position - middle;
++  const float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
++  const float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
++  const float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
++  const float2 w3 = f * f * (-0.5f + 0.5f * f);
++  const float2 w12 = w1 + w2;
++  const float2 p0 = (middle - 1.0f) / size;
++  const float2 p12 = (middle + w2 / w12) / size;
++  const float2 p3 = (middle + 2.0f) / size;
++  float3 sum = 0.0f;
++  sum += picture.sample(s, float2(p0.x, p0.y), level(0.0f)).rgb * w0.x * w0.y;
++  sum += picture.sample(s, float2(p12.x, p0.y), level(0.0f)).rgb * w12.x * w0.y;
++  sum += picture.sample(s, float2(p3.x, p0.y), level(0.0f)).rgb * w3.x * w0.y;
++  sum += picture.sample(s, float2(p0.x, p12.y), level(0.0f)).rgb * w0.x * w12.y;
++  sum += picture.sample(s, float2(p12.x, p12.y), level(0.0f)).rgb * w12.x * w12.y;
++  sum += picture.sample(s, float2(p3.x, p12.y), level(0.0f)).rgb * w3.x * w12.y;
++  sum += picture.sample(s, float2(p0.x, p3.y), level(0.0f)).rgb * w0.x * w3.y;
++  sum += picture.sample(s, float2(p12.x, p3.y), level(0.0f)).rgb * w12.x * w3.y;
++  sum += picture.sample(s, float2(p3.x, p3.y), level(0.0f)).rgb * w3.x * w3.y;
++  return saturate(sum);
++}
++
++static float xe_noise(uint2 pixel, uint frame) {
++  uint n = pixel.x * 1973u + pixel.y * 9277u + frame * 26699u + 1u;
++  n = (n ^ (n >> 15u)) * 2246822519u;
++  n = (n ^ (n >> 13u)) * 3266489917u;
++  return float(n >> 8u) * (1.0f / 16777216.0f) - 0.5f;
++}
++
++fragment float4 xe_picture_finish_ps(float4 position [[position]],
++                                     texture2d<float> picture [[texture(0)]],
++                                     sampler s [[sampler(0)]], constant Finish& c [[buffer(0)]]) {
++  const float2 pixel = floor(position.xy) - float2(c.output_offset);
++  const float2 at = (pixel + 0.5f) * c.output_size_inv;
++  float3 color = c.cubic ? xe_cubic(picture, s, at) : picture.sample(s, at, level(0.0f)).rgb;
++  if (c.sharpness > 0.0f) {
++    // As contrast adaptive sharpening: least where there is much contrast already.
++    const float2 texel = 1.0f / float2(picture.get_width(), picture.get_height());
++    const float3 up = picture.sample(s, at - float2(0.0f, texel.y), level(0.0f)).rgb;
++    const float3 down = picture.sample(s, at + float2(0.0f, texel.y), level(0.0f)).rgb;
++    const float3 left = picture.sample(s, at - float2(texel.x, 0.0f), level(0.0f)).rgb;
++    const float3 right = picture.sample(s, at + float2(texel.x, 0.0f), level(0.0f)).rgb;
++    const float3 least = min(color, min(min(up, down), min(left, right)));
++    const float3 most = max(color, max(max(up, down), max(left, right)));
++    const float3 room = sqrt(saturate(min(least, 1.0f - most) / max(most, 1.0e-4f)));
++    const float3 weight = room * (-c.sharpness * 0.2f);
++    color = saturate((color + (up + down + left + right) * weight) / (1.0f + 4.0f * weight));
++  }
++  color = pow(max(color, 0.0f), 1.0f / c.gamma);
++  color = (color - 0.5f) * c.contrast + 0.5f + c.brightness;
++  color = saturate(color * float3(c.red, c.green, c.blue));
++  const float gray = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
++  color = saturate(mix(float3(gray), color, c.saturation));
++  if (c.filter == 1u) {
++    // Blue in the shadows, orange in the lights, a soft curve.
++    const float3 curve = color * color * (3.0f - 2.0f * color);
++    const float3 graded = mix(color, curve, 0.35f) +
++                          mix(float3(-0.02f, 0.005f, 0.035f), float3(0.035f, 0.008f, -0.03f), gray);
++    color = saturate(graded);
++  } else if (c.filter == 2u) {
++    color = float3(gray);
++  } else if (c.filter == 3u) {
++    color = saturate(float3(gray) * float3(1.10f, 0.95f, 0.74f));
++  }
++  if (c.vignette > 0.0f) {
++    const float2 from_middle = (at - 0.5f) * float2(1.0f, 0.8f);
++    color *= 1.0f - c.vignette * smoothstep(0.25f, 0.68f, length(from_middle));
++  }
++  if (c.grain > 0.0f) {
++    color += xe_noise(uint2(pixel), c.frame) * c.grain * 0.16f * (1.0f - 0.5f * gray);
++  }
++  if (c.dither) {
++    color += xe_noise(uint2(pixel) + 17u, 0u) * (1.0f / 255.0f);
++  }
++  return float4(saturate(color), 1.0f);
++}
+diff --git a/src/xenia/ui/metal/metal_presenter.mm b/src/xenia/ui/metal/metal_presenter.mm
+index ffe78ee40..fba115b85 100644
+--- a/src/xenia/ui/metal/metal_presenter.mm
++++ b/src/xenia/ui/metal/metal_presenter.mm
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "xenia/ui/metal/metal_presenter.h"
++#include "xenia/ui/metal/metal_picture_finish.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -390,6 +391,11 @@ bool MetalPresenter::CaptureGuestOutput(RawImage& image_out) {
+   return true;
+ }
+ 
++static bool EncodePictureFinish(void* device, id<MTLRenderCommandEncoder> encoder, id picture,
++                                id sampler, const int32_t* output_offset,
++                                const float* output_size_inv, const void* vertex_constants,
++                                size_t vertex_constants_size, uint32_t format);
++
+ bool MetalPresenter::LayOutGuestOutput(const GuestOutputProperties& guest_output_properties,
+                                        const GuestOutputPaintConfig& guest_output_paint_config,
+                                        uint32_t drawable_width, uint32_t drawable_height,
+@@ -495,6 +501,14 @@ void MetalPresenter::EncodeGuestOutputDraw(id render_encoder_id, const GuestOutp
+     return;
+   }
+ 
++  if (guest_output_sampler_ &&
++      EncodePictureFinish(device_, render_encoder, picture, guest_output_sampler_,
++                          draw.fragment_constants.output_offset,
++                          draw.fragment_constants.output_size_inv, &draw.constants,
++                          sizeof(draw.constants), drawable_format)) {
++    return;
++  }
++
+   [render_encoder setRenderPipelineState:draw.dither ? guest_output_pipeline_bilinear_dither_
+                                                      : guest_output_pipeline_bilinear_];
+   [render_encoder setVertexBytes:&draw.constants length:sizeof(draw.constants) atIndex:0];
+@@ -1306,8 +1320,206 @@ id<MTLRenderPipelineState> CreateSourcePipeline(void* device_ptr, const char* so
+   return pipeline;
+ }
+ 
++constexpr char kPictureFinishShaderSource[] = R"METAL(
++#include <metal_stdlib>
++using namespace metal;
++
++struct FinishVertex {
++  float2 offset;
++  float2 size;
++};
++struct Finish {
++  int2 output_offset;
++  float2 output_size_inv;
++  float sharpness;
++  float saturation;
++  float brightness;
++  float contrast;
++  float gamma;
++  float red;
++  float green;
++  float blue;
++  float vignette;
++  float grain;
++  uint filter;
++  uint cubic;
++  uint dither;
++  uint frame;
++};
++
++vertex float4 xe_picture_finish_vs(uint id [[vertex_id]], constant FinishVertex& c [[buffer(0)]]) {
++  return float4(c.offset + float2((uint2(id) >> uint2(0u, 1u)) & 1u) * c.size, 0.0f, 1.0f);
++}
++
++// Catmull-Rom with nine filtered reads.
++static float3 xe_cubic(texture2d<float> picture, sampler s, float2 at) {
++  const float2 size = float2(picture.get_width(), picture.get_height());
++  const float2 position = at * size;
++  const float2 middle = floor(position - 0.5f) + 0.5f;
++  const float2 f = position - middle;
++  const float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
++  const float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
++  const float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
++  const float2 w3 = f * f * (-0.5f + 0.5f * f);
++  const float2 w12 = w1 + w2;
++  const float2 p0 = (middle - 1.0f) / size;
++  const float2 p12 = (middle + w2 / w12) / size;
++  const float2 p3 = (middle + 2.0f) / size;
++  float3 sum = 0.0f;
++  sum += picture.sample(s, float2(p0.x, p0.y), level(0.0f)).rgb * w0.x * w0.y;
++  sum += picture.sample(s, float2(p12.x, p0.y), level(0.0f)).rgb * w12.x * w0.y;
++  sum += picture.sample(s, float2(p3.x, p0.y), level(0.0f)).rgb * w3.x * w0.y;
++  sum += picture.sample(s, float2(p0.x, p12.y), level(0.0f)).rgb * w0.x * w12.y;
++  sum += picture.sample(s, float2(p12.x, p12.y), level(0.0f)).rgb * w12.x * w12.y;
++  sum += picture.sample(s, float2(p3.x, p12.y), level(0.0f)).rgb * w3.x * w12.y;
++  sum += picture.sample(s, float2(p0.x, p3.y), level(0.0f)).rgb * w0.x * w3.y;
++  sum += picture.sample(s, float2(p12.x, p3.y), level(0.0f)).rgb * w12.x * w3.y;
++  sum += picture.sample(s, float2(p3.x, p3.y), level(0.0f)).rgb * w3.x * w3.y;
++  return saturate(sum);
++}
++
++static float xe_noise(uint2 pixel, uint frame) {
++  uint n = pixel.x * 1973u + pixel.y * 9277u + frame * 26699u + 1u;
++  n = (n ^ (n >> 15u)) * 2246822519u;
++  n = (n ^ (n >> 13u)) * 3266489917u;
++  return float(n >> 8u) * (1.0f / 16777216.0f) - 0.5f;
++}
++
++fragment float4 xe_picture_finish_ps(float4 position [[position]],
++                                     texture2d<float> picture [[texture(0)]],
++                                     sampler s [[sampler(0)]], constant Finish& c [[buffer(0)]]) {
++  const float2 pixel = floor(position.xy) - float2(c.output_offset);
++  const float2 at = (pixel + 0.5f) * c.output_size_inv;
++  float3 color = c.cubic ? xe_cubic(picture, s, at) : picture.sample(s, at, level(0.0f)).rgb;
++  if (c.sharpness > 0.0f) {
++    // As contrast adaptive sharpening: least where there is much contrast already.
++    const float2 texel = 1.0f / float2(picture.get_width(), picture.get_height());
++    const float3 up = picture.sample(s, at - float2(0.0f, texel.y), level(0.0f)).rgb;
++    const float3 down = picture.sample(s, at + float2(0.0f, texel.y), level(0.0f)).rgb;
++    const float3 left = picture.sample(s, at - float2(texel.x, 0.0f), level(0.0f)).rgb;
++    const float3 right = picture.sample(s, at + float2(texel.x, 0.0f), level(0.0f)).rgb;
++    const float3 least = min(color, min(min(up, down), min(left, right)));
++    const float3 most = max(color, max(max(up, down), max(left, right)));
++    const float3 room = sqrt(saturate(min(least, 1.0f - most) / max(most, 1.0e-4f)));
++    const float3 weight = room * (-c.sharpness * 0.2f);
++    color = saturate((color + (up + down + left + right) * weight) / (1.0f + 4.0f * weight));
++  }
++  color = pow(max(color, 0.0f), 1.0f / c.gamma);
++  color = (color - 0.5f) * c.contrast + 0.5f + c.brightness;
++  color = saturate(color * float3(c.red, c.green, c.blue));
++  const float gray = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
++  color = saturate(mix(float3(gray), color, c.saturation));
++  if (c.filter == 1u) {
++    // Blue in the shadows, orange in the lights, a soft curve.
++    const float3 curve = color * color * (3.0f - 2.0f * color);
++    const float3 graded = mix(color, curve, 0.35f) +
++                          mix(float3(-0.02f, 0.005f, 0.035f), float3(0.035f, 0.008f, -0.03f), gray);
++    color = saturate(graded);
++  } else if (c.filter == 2u) {
++    color = float3(gray);
++  } else if (c.filter == 3u) {
++    color = saturate(float3(gray) * float3(1.10f, 0.95f, 0.74f));
++  }
++  if (c.vignette > 0.0f) {
++    const float2 from_middle = (at - 0.5f) * float2(1.0f, 0.8f);
++    color *= 1.0f - c.vignette * smoothstep(0.25f, 0.68f, length(from_middle));
++  }
++  if (c.grain > 0.0f) {
++    color += xe_noise(uint2(pixel), c.frame) * c.grain * 0.16f * (1.0f - 0.5f * gray);
++  }
++  if (c.dither) {
++    color += xe_noise(uint2(pixel) + 17u, 0u) * (1.0f / 255.0f);
++  }
++  return float4(saturate(color), 1.0f);
++}
++)METAL";
++
++struct PictureFinishConstants {
++  int32_t output_offset[2];
++  float output_size_inv[2];
++  float sharpness;
++  float saturation;
++  float brightness;
++  float contrast;
++  float gamma;
++  float red;
++  float green;
++  float blue;
++  float vignette;
++  float grain;
++  uint32_t filter;
++  uint32_t cubic;
++  uint32_t dither;
++  uint32_t frame;
++};
++
++std::mutex picture_finish_mutex;
++PictureFinish picture_finish;
++
++PictureFinish GetPictureFinish() {
++  std::lock_guard<std::mutex> lock(picture_finish_mutex);
++  return picture_finish;
++}
++
+ }  // namespace
+ 
++void SetPictureFinish(const PictureFinish& finish) {
++  std::lock_guard<std::mutex> lock(picture_finish_mutex);
++  picture_finish = finish;
++}
++
++// Draws the picture with the player's finish. False when there is none, or no pipeline for it.
++static bool EncodePictureFinish(void* device, id<MTLRenderCommandEncoder> encoder, id picture,
++                                id sampler, const int32_t* output_offset,
++                                const float* output_size_inv, const void* vertex_constants,
++                                size_t vertex_constants_size, uint32_t format) {
++  const PictureFinish finish = GetPictureFinish();
++  if (finish == PictureFinish{}) {
++    return false;
++  }
++  // The screen has one of these, made when a finish is first asked for.
++  static std::mutex pipeline_mutex;
++  static id pipeline = nil;
++  static uint32_t pipeline_format = 0;
++  std::lock_guard<std::mutex> lock(pipeline_mutex);
++  if (pipeline_format != format) {
++    [pipeline release];
++    pipeline_format = format;
++    pipeline = CreateSourcePipeline(device, kPictureFinishShaderSource, "xe_picture_finish", format,
++                                    false);
++  }
++  if (!pipeline) {
++    return false;
++  }
++  static uint32_t frame = 0;
++  const PictureFinishConstants constants = {
++      {output_offset[0], output_offset[1]},
++      {output_size_inv[0], output_size_inv[1]},
++      finish.sharpness,
++      finish.saturation,
++      finish.brightness,
++      finish.contrast,
++      std::max(finish.gamma, 0.1f),
++      1.0f + 0.12f * finish.warmth,
++      1.0f + 0.01f * finish.warmth,
++      1.0f - 0.16f * finish.warmth,
++      finish.vignette,
++      finish.grain,
++      uint32_t(finish.filter),
++      finish.cubic,
++      finish.dither,
++      ++frame,
++  };
++  [encoder setRenderPipelineState:pipeline];
++  // Its first two pairs are the rectangle.
++  [encoder setVertexBytes:vertex_constants length:vertex_constants_size atIndex:0];
++  [encoder setFragmentBytes:&constants length:sizeof(constants) atIndex:0];
++  [encoder setFragmentTexture:picture atIndex:0];
++  [encoder setFragmentSamplerState:sampler atIndex:0];
++  [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++  return true;
++}
++
+ bool MetalPresenter::EnsureTouchGlassPipeline(uint32_t pixel_format) {
+   // A failed pipeline is only retried for another format.
+   if (touch_glass_pipeline_format_ == pixel_format) {
