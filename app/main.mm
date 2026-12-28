@@ -189,6 +189,9 @@ int main(int argc, char** argv) {
             .firstObject.fileSystemRepresentation;
     const std::string game = documents + "/rottr-game";
 
+    // The game's library reads this one itself while the game goes on.
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"auto_scene" : @1}];
+
     UIWindow* launcher = nil;
     if (LoadPlayerSettings().show_launcher) {
       launcher = RunLauncher(HasMetalDriver(), @(documents.c_str()));
