@@ -43,6 +43,7 @@ static rex::kernel::RecompiledModule* LoadGameLibrary() {
     return nullptr;
   }
   using Entry = rex::kernel::RecompiledModule* (*)();
+  g_integrity = reinterpret_cast<bool (*)()>(dlsym(library, "RiseIntegrityOK"));
   const auto entry = reinterpret_cast<Entry>(dlsym(library, "RiseRecompiledModule"));
   return entry ? entry() : nullptr;
 }
@@ -72,6 +73,9 @@ struct MetalDriver {
   void (*set_finish)(const float*, int) = nullptr;
 };
 MetalDriver g_metal;
+
+// Set when the game library is loaded: tells whether the app's mark is untouched.
+bool (*g_integrity)() = nullptr;
 
 bool HasMetalDriver() {
   if (@available(iOS 26.0, *)) {
@@ -379,6 +383,9 @@ int main(int argc, char** argv) {
             stringWithFormat:@"Runtime started.\nGraphics: %s\n\nThis app has no game in it.\nTry "
                              @"the buttons and sticks.",
                              app.GetGraphics().GetDriverName().c_str()];
+      } else if (g_integrity && !g_integrity()) {
+        controls.message = @"ไฟล์แอปนี้ถูกแก้ไข จึงเปิดเกมไม่ได้\nกรุณาติดตั้งตัวจริงจาก แอดทอส (สแกน QR ที่หน้าแรก)";
+        running = false;
       } else if (source.state == GameState::kReady) {
         running = static_cast<bool>(app.LaunchTitle());
       } else {
