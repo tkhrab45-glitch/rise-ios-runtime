@@ -292,7 +292,8 @@ int main(int argc, char** argv) {
         if (metal && g_metal.set_picture) {
           const CGSize screen = UIScreen.mainScreen.nativeBounds.size;
           g_metal.set_picture(
-              now.frame_limit,
+              // The game's library lets the game go up to 60. The driver only slows it down.
+              now.frame_limit == 60 ? 0 : now.frame_limit,
               now.output_height ? now.output_height
                                 : static_cast<int>(MIN(screen.width, screen.height)),
               now.scaler, now.antialiasing, now.anisotropic, now.picture_size);
