@@ -23,6 +23,8 @@ jobs:
           sed -e 's/${MACOSX_BUNDLE_EXECUTABLE_NAME}/rise/' -e 's/${MACOSX_BUNDLE_GUI_IDENTIFIER}/org.rise.preview/' \
             -e 's/${CMAKE_OSX_DEPLOYMENT_TARGET}/18.0/' -e 's/iPhoneOS/iPhoneSimulator/' app/Info.plist.in > Preview.app/Info.plist
           plutil -lint Preview.app/Info.plist
+          sips -s format png /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns --out Preview.app/badge.png
+          printf 'A small picture' > Preview.app/badge.txt
           codesign --force --sign - Preview.app
       - name: Pictures
         run: |
@@ -32,7 +34,7 @@ jobs:
           xcrun simctl boot "$id" && xcrun simctl bootstatus "$id"
           xcrun simctl install "$id" Preview.app
           mkdir -p shots
-          for page in run 0e 1 1e 2 3 3e 4 5 5e 6 game play; do
+          for page in run 1 game play; do
             xcrun simctl launch --terminate-running-process "$id" org.rise.preview "$page"
             sleep 8
             xcrun simctl io "$id" screenshot "shots/$page.png"

@@ -12,6 +12,9 @@
 @implementation LauncherController {
   Backdrop* _backdrop;
   UIImageView* _icon;
+  UIButton* _badge;
+  UILabel* _badgeText;
+  NSURL* _badgeLink;
   UIStackView* _titles;
   UILabel* _state;
   UIButton* _play;
@@ -70,6 +73,35 @@
   _icon.layer.borderWidth = 1;
   _icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
   [self.view addSubview:_icon];
+
+  // A private copy of the app can have a small picture beside the cover: badge.png, and badge.txt
+  // with the text below it and the address a tap opens, a line each.
+  NSBundle* bundle = NSBundle.mainBundle;
+  if (UIImage* picture =
+          [UIImage imageWithContentsOfFile:[bundle pathForResource:@"badge" ofType:@"png"] ?: @""]) {
+    NSArray<NSString*>* lines =
+        [([NSString stringWithContentsOfFile:[bundle pathForResource:@"badge" ofType:@"txt"] ?: @""
+                                    encoding:NSUTF8StringEncoding
+                                       error:nil]
+              ?: @"") componentsSeparatedByString:@"\n"];
+    _badge = [UIButton buttonWithType:UIButtonTypeCustom];
+    [_badge setImage:picture forState:UIControlStateNormal];
+    _badge.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    _badge.contentHorizontalAlignment = UIControlContentHorizontalAlignmentFill;
+    _badge.contentVerticalAlignment = UIControlContentVerticalAlignmentFill;
+    _badge.layer.cornerRadius = 10;
+    _badge.clipsToBounds = YES;
+    _badge.accessibilityLabel = lines.firstObject;
+    [_badge addTarget:self action:@selector(openBadge) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_badge];
+    _badgeText = [self label:lines.firstObject
+                        font:[UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]
+                       alpha:0.9];
+    _badgeText.numberOfLines = 1;
+    _badgeText.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:_badgeText];
+    _badgeLink = lines.count > 1 && lines[1].length ? [NSURL URLWithString:lines[1]] : nil;
+  }
 
   // A private copy of the app can name who made it.
   NSString* credit = [NSString
@@ -158,6 +190,11 @@
 
   const CGFloat side = MAX(84, MIN(132, area.size.height * 0.32));
   _icon.frame = CGRectMake(x, area.origin.y, side, side);
+  const CGFloat badge = MIN(left - side - 12, side - 22);
+  const CGFloat badge_x = x + side + 12 + (left - side - 12 - badge) / 2;
+  _badge.frame = CGRectMake(badge_x, area.origin.y, badge, badge);
+  _badgeText.frame =
+      CGRectMake(x + side + 8, CGRectGetMaxY(_icon.frame) - 18, left - side - 8, 18);
   _titles.frame = CGRectMake(
       x, CGRectGetMaxY(_icon.frame) + 10, left,
       [_titles systemLayoutSizeFittingSize:CGSizeMake(left, 0)
@@ -249,6 +286,12 @@
   ApplyPreset(button.tag);
   [_list reload];
   [self markPreset];
+}
+
+- (void)openBadge {
+  if (_badgeLink) {
+    [UIApplication.sharedApplication openURL:_badgeLink options:@{} completionHandler:nil];
+  }
 }
 
 - (void)turned {
